@@ -217,8 +217,6 @@ def test_admin_gift_promo_announce(client, economy):
     client.post("/admin/promo/disable", json={"code": "seal"}, headers=ADMIN)
     assert Player(client, "Bob").rpc("promo.redeem", {"code": "SEAL"})["errorCode"] == "PromoCodeNotFound"
     assert client.post("/admin/announce", json={"message": "hi"}, headers=ADMIN).json["sentTo"] == 2
-    p.rpc("report.user", {"targetUserID": p.id, "reason": "test"})
-    assert client.get("/admin/reports", headers=ADMIN).json["reports"][0]["target"] == "Ann"
     assert len(client.get("/admin/players?q=an", headers=ADMIN).json["players"]) == 1
 
 
@@ -323,3 +321,65 @@ def test_voice_mutes(client):
     assert poll() == [c.id]
     for junk in ({}, {"users": "x"}, []):
         assert client.post("/v2/voice/mutes", json=junk).json == []
+
+
+def test_reports(client):
+    a, b, c = (Player(client, n) for n in ("Ann", "Bob", "Cat"))
+    get = lambda: client.get("/admin/reports", headers=ADMIN).json["reports"]
+    report = lambda who, target, reason="cheating": who.rpc("report.user", {"targetUserID": target, "reason": reason})
+    report(a, b.id), report(a, b.id), report(c, b.id, 3)
+    report(a, a.id), report(a, ""), report(a, None)
+    rows = get()
+    assert [(r["reporter"], r["target"], r["reason"], r["reported_by"]) for r in rows] == [
+        ("Cat", "Bob", "3", 2), ("Ann", "Bob", "cheating", 2)]
+    assert not rows[0]["target_banned"]
+    client.post("/admin/ban", json={"player": "Bob"}, headers=ADMIN)
+    assert get()[0]["target_banned"]
+    assert client.post("/admin/reports/close", json={"player": "Bob"}, headers=ADMIN).json["closed"] == 2
+    assert get() == []
+    report(a, b.id)
+    assert len(get()) == 1
+
+
+def test_bad_payloads_do_not_crash_or_wipe(client, economy):
+    p = Player(client, "Ann")
+    p.rpc("preferences.set", {"masterVolume": 0.5})
+    junk = [None, 1, -1, "x", True, [1], [{}], {"a": 1}]
+    names = [str(r).rsplit("/", 1)[1] for r in backend.app.url_map.iter_rules()
+             if str(r).startswith("/v2/rpc/") and "<" not in str(r) and "preferences.set" not in str(r)]
+    keys = backend.TEXT_FIELDS | backend.ID_LIST_FIELDS | {"items", "settings", "amount", "price"}
+    for name in names:
+        for value in junk:
+            p.call("POST", f"/v2/rpc/{name}", json={"payload": json.dumps(value)})
+            p.rpc(name, {k: value for k in keys})
+    p.rpc("preferences.set", {})
+    p.call("POST", "/v2/rpc/preferences.set", json={"payload": "not json"})
+    assert p.rpc("preferences.get") == {"masterVolume": 0.5}
+
+
+def test_login_without_a_name_keeps_the_old_one(client):
+    login = lambda: backend.verify_jwt(client.post("/v2/account/authenticate/device", json={"id": "d", "username": ""}).json["token"])
+    first = login()
+    name = lambda: Player(client, "Zed").call("GET", f"/v2/user?ids={first}").json["users"][0]["username"]
+    before = name()
+    assert before.startswith("Player") and login() == first and name() == before
+
+
+def test_deleted_account_must_log_in_again(client):
+    p = Player(client, "Ann")
+    with backend.app.app_context():
+        db = backend.get_db()
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("DELETE FROM users")
+        db.commit()
+    assert p.call("GET", "/v2/storage").status_code == 401
+    res = p.call("POST", "/v2/account/authenticate/custom?username=Ann", json={"id": "device-Ann"})
+    assert res.status_code == 200
+
+
+def test_owned_items_are_not_charged_again(client, economy):
+    p = Player(client, "Ann")
+    before = p.wallet()
+    item = "acc_ear_l_earring_banana"
+    assert p.rpc("purchase.avatarItems", {"itemIDs": [item, item]})["wallet"] == before
+    assert p.rpc("store.buyAvatar", {"itemId": item, "price": 400})["wallet"] == before

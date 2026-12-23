@@ -447,6 +447,10 @@ def init_db():
         cur.execute("SELECT fish_currency FROM wallets LIMIT 1")
     except sqlite3.OperationalError:
         cur.execute("ALTER TABLE wallets ADD COLUMN fish_currency INTEGER NOT NULL DEFAULT 0")
+    try:
+        cur.execute("SELECT handled FROM user_reports LIMIT 1")
+    except sqlite3.OperationalError:
+        cur.execute("ALTER TABLE user_reports ADD COLUMN handled INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -503,16 +507,51 @@ def safe_json_body(req):
     return {}
 
 def parse_rpc_payload(req):
-    body = safe_json_body(req)
-    if "payload" not in body:
-        return body
-    payload = body["payload"]
-    if isinstance(payload, dict):
-        return payload
-    try:
-        return json.loads(payload)
-    except Exception:
-        return {}
+    """The RPC's payload exactly as sent. Always a dict."""
+    payload = safe_json_body(req)
+    if "payload" in payload:
+        payload = payload["payload"]
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+def to_text(value):
+    """Client value as text, so odd types can't crash a handler."""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return str(value)
+
+def dict_list(value):
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+TEXT_FIELDS = {
+    "targetUserID", "reason", "roomCode", "missionID", "progress", "date", "scavengerHuntID", "scavengerHuntItemID",
+    "code", "itemId", "itemID", "nodeId", "nodeID", "upgradeID", "upgradeId", "currency", "attestID", "attestData",
+    "product_id", "productId", "sku", "Sku", "id", "ID", "transactionId", "transaction_id",
+}
+ID_LIST_FIELDS = {"itemIDs", "missionIDs", "userIDs", "questOrStepIDs", "questIDs"}
+
+def rpc_fields(req):
+    """The RPC's payload with known fields forced to the type handlers expect."""
+    fields = {}
+    for key, value in parse_rpc_payload(req).items():
+        if value is None:
+            continue
+        if key in TEXT_FIELDS:
+            value = to_text(value)
+        elif key in ID_LIST_FIELDS:
+            value = [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+        elif key == "items":
+            value = dict_list(value)
+        elif key == "settings":
+            value = value if isinstance(value, dict) else {}
+        fields[key] = value
+    return fields
 
 def b64url(obj):
     return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode().rstrip("=")
@@ -755,8 +794,8 @@ def read_storage(user_id, collection, key, default=None):
         try:
             return json.loads(row["value"])
         except Exception:
-            return default or {}
-    return default or {}
+            return {} if default is None else default
+    return {} if default is None else default
 
 def write_storage(user_id, collection, key, value, pread=1, pwrite=1):
     db      = get_db()
@@ -899,30 +938,27 @@ def _authenticate(custom_id, username):
     touch_activity(user_id)
     return user_id, session_response(user_id, username), 200
 
-@app.route("/v2/account/authenticate/custom", methods=["POST", "GET"])
-def authenticate_custom():
-    body      = safe_json_body(request)
-    custom_id = body.get("id", "") or request.args.get("id", "")
-    username  = request.args.get("username", "") or body.get("username", f"Player{secrets.token_hex(3).upper()}")
-    _, resp, code = _authenticate(custom_id, username)
-    return resp, code
+def login_username(custom_id):
+    """The name the client sent, else the name this device already has, else a new one."""
+    given = request.args.get("username", "") or to_text(safe_json_body(request).get("username"))
+    known = get_db().execute("SELECT username FROM users WHERE custom_id = ?", (custom_id,)).fetchone() if custom_id else None
+    return given or (known["username"] if known else f"Player{secrets.token_hex(3).upper()}")
 
+@app.route("/v2/account/authenticate/custom", methods=["POST", "GET"])
 @app.route("/v2/account/authenticate/device", methods=["POST", "GET"])
 def authenticate_device():
-    body      = safe_json_body(request)
-    device_id = body.get("id", "") or request.args.get("id", "")
-    username  = request.args.get("username", "") or body.get("username", f"Player{secrets.token_hex(3).upper()}")
-    _, resp, code = _authenticate(device_id, username)
+    device_id = to_text(safe_json_body(request).get("id")) or request.args.get("id", "")
+    _, resp, code = _authenticate(device_id, login_username(device_id))
     return resp, code
 
 @app.route("/v2/account/authenticate/steam", methods=["POST", "GET"])
 def authenticate_steam():
     body      = safe_json_body(request)
-    vars_     = body.get("vars", {})
-    device_id = vars_.get("deviceID", "") or body.get("id", "") or request.args.get("id", "")
-    given     = request.args.get("username", "") or body.get("username", "")
-    username  = given or f"Player{secrets.token_hex(3).upper()}"
-    custom_id = device_id or hashlib.md5(username.encode()).hexdigest()
+    vars_     = body.get("vars") if isinstance(body.get("vars"), dict) else {}
+    device_id = to_text(vars_.get("deviceID")) or to_text(body.get("id")) or request.args.get("id", "")
+    prefix    = "" if STEAM_LINK_BY_IP else STEAM_ID_PREFIX
+    username  = login_username(prefix + device_id if device_id else "")
+    custom_id = prefix + (device_id or hashlib.md5(username.encode()).hexdigest())
     db        = get_db()
 
     if STEAM_LINK_BY_IP:
@@ -934,11 +970,6 @@ def authenticate_steam():
         if ip_user:
             custom_id = ip_user["custom_id"]
             username  = ip_user["username"]
-    else:
-        custom_id = STEAM_ID_PREFIX + custom_id
-        known     = db.execute("SELECT username FROM users WHERE custom_id = ?", (custom_id,)).fetchone()
-        if known and not given:
-            username = known["username"]  # don't rename them on every login
 
     players = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     _, resp, code = _authenticate(custom_id, username)
@@ -950,11 +981,9 @@ def authenticate_steam():
 
 @app.route("/v2/account/authenticate/email", methods=["POST", "GET"])
 def authenticate_email():
-    body     = safe_json_body(request)
-    email    = body.get("email", "") or request.args.get("email", "")
-    username = request.args.get("username", "") or body.get("username", f"Player{secrets.token_hex(3).upper()}")
-    custom_id = hashlib.md5(email.encode()).hexdigest() if email else hashlib.md5(username.encode()).hexdigest()
-    _, resp, code = _authenticate(custom_id, username)
+    email     = to_text(safe_json_body(request).get("email")) or request.args.get("email", "")
+    custom_id = hashlib.md5(email.encode()).hexdigest() if email else ""
+    _, resp, code = _authenticate(custom_id, login_username(custom_id))
     return resp, code
 
 @app.route("/v2/account/session/refresh", methods=["POST", "GET"])
@@ -1093,7 +1122,7 @@ def _normalize_b64(s):
 @app.route("/v2/rpc/attest.check", methods=["POST"])
 def attest_check():
     now         = int(time.time())
-    payload     = parse_rpc_payload(request)
+    payload     = rpc_fields(request)
     attest_id   = payload.get("attestID", "")
     attest_data = payload.get("attestData", "")
 
@@ -1225,13 +1254,13 @@ def storage_read_by_ids():
     if not user_id:
         return jsonify({"error": "unauthorized"}), 401
     body       = safe_json_body(request)
-    object_ids = body.get("object_ids", [])
+    object_ids = dict_list(body.get("object_ids"))
     db         = get_db()
     results    = []
     for obj_id in object_ids:
         row = db.execute(
             "SELECT * FROM storage WHERE user_id = ? AND collection = ? AND key = ?",
-            (user_id, obj_id.get("collection", ""), obj_id.get("key", ""))
+            (user_id, to_text(obj_id.get("collection")), to_text(obj_id.get("key")))
         ).fetchone()
         if row:
             results.append(serialize_storage_object(dict(row)))
@@ -1245,18 +1274,16 @@ def storage_write_bulk():
     if not user_id:
         return jsonify({"error": "unauthorized"}), 401
     body    = safe_json_body(request)
-    objects = body.get("objects", [])
+    objects = dict_list(body.get("objects"))
     db      = get_db()
     now     = iso_now()
     acks    = []
     for obj in objects:
-        coll  = obj.get("collection", "")
-        key   = obj.get("key", "")
-        value = obj.get("value", "{}")
-        pread  = obj.get("permission_read", 1)
-        pwrite = obj.get("permission_write", 1)
-        if isinstance(value, (dict, list)):
-            value = json.dumps(value)
+        coll  = to_text(obj.get("collection"))
+        key   = to_text(obj.get("key"))
+        value = to_text(obj.get("value")) or "{}"
+        pread  = to_int(obj.get("permission_read"), 1)
+        pwrite = to_int(obj.get("permission_write"), 1)
         ver = make_version()
         db.execute("""
             INSERT INTO storage (user_id,collection,key,value,version,permission_read,permission_write,create_time,update_time)
@@ -1276,11 +1303,11 @@ def storage_delete():
     if not user_id:
         return jsonify({"error": "unauthorized"}), 401
     body       = safe_json_body(request)
-    object_ids = body.get("object_ids", [])
+    object_ids = dict_list(body.get("object_ids"))
     db         = get_db()
     for obj_id in object_ids:
         db.execute("DELETE FROM storage WHERE user_id = ? AND collection = ? AND key = ?",
-                   (user_id, obj_id.get("collection", ""), obj_id.get("key", "")))
+                   (user_id, to_text(obj_id.get("collection")), to_text(obj_id.get("key"))))
     db.commit()
     return jsonify({})
 
@@ -1368,7 +1395,7 @@ def avatar_update():
 @app.route("/v2/rpc/avatar.getAvatars", methods=["POST", "GET"])
 @app.route("/v2/rpc/avatar.get",         methods=["POST", "GET"])
 def avatar_get_avatars():
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     user_ids  = payload.get("userIDs", [])
     db        = get_db()
     result_ids, result_avatars = [], []
@@ -1389,12 +1416,13 @@ def purchase_avatar_items():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload  = parse_rpc_payload(request)
+    payload  = rpc_fields(request)
     item_ids = payload.get("itemIDs", [])
     db       = get_db()
     wallet   = fetch_wallet(user_id)
+    owned    = read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", [])
     if not is_weekend_est():
-        total_price = sum(get_avatar_item_price(i) for i in item_ids)
+        total_price = sum(get_avatar_item_price(i) for i in set(item_ids) - set(owned))
         if total_price > 0 and serialize_wallet(wallet, user_id)["hardCurrency"] < total_price:
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
         if total_price > 0:
@@ -1435,7 +1463,7 @@ def mining_collect():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload        = parse_rpc_payload(request)
+    payload        = rpc_fields(request)
     hard_currency  = to_amount(payload.get("hardCurrency", 0))
     research_points = to_amount(payload.get("researchPoints", 0))
     db = get_db()
@@ -1456,7 +1484,7 @@ def mining_sell():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload     = parse_rpc_payload(request)
+    payload     = rpc_fields(request)
     total_value = sum(to_amount(item.get("value", 0)) for item in payload.get("items", []))
     db          = get_db()
     if not is_weekend_est() and total_value:
@@ -1470,7 +1498,7 @@ def store_buy():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload  = parse_rpc_payload(request)
+    payload  = rpc_fields(request)
     price    = to_amount(payload.get("price", 0))
     currency = payload.get("currency", "soft")
     db       = get_db()
@@ -1489,12 +1517,13 @@ def store_buy_avatar():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     item_id = payload.get("itemId", "")
     price   = to_amount(payload.get("price", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
-    if not is_weekend_est():
+    owned   = read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", [])
+    if not is_weekend_est() and item_id not in owned:
         if wallet["hard_currency"] < price:
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
         db.execute("UPDATE wallets SET hard_currency = hard_currency - ? WHERE user_id = ?", (price, user_id))
@@ -1519,7 +1548,7 @@ def wallet_update():
     if is_weekend_est():
         wallet = fetch_wallet(user_id)
         return jsonify({"payload": json.dumps(serialize_wallet(wallet, user_id))})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     db      = get_db()
     sets, vals = [], []
     for field, col in [("softCurrency","soft_currency"),("hardCurrency","hard_currency"),
@@ -1541,7 +1570,7 @@ def update_wallet_currency():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": "{}"})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     amount  = to_int(payload.get("amount", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
@@ -1587,7 +1616,7 @@ def fish_update_wallet():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"success": False, "balance": 0})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     amount  = to_int(payload.get("amount", 0))
     db      = get_db()
     if amount != 0 and not is_weekend_est():
@@ -1604,7 +1633,8 @@ def fish_save_inventory():
         return jsonify({"payload": "{}"})
     if not is_weekend_est():
         payload = parse_rpc_payload(request)
-        write_storage(user_id, "user_inventory", "fishing", payload)
+        if payload:
+            write_storage(user_id, "user_inventory", "fishing", payload)
     return jsonify({"payload": "{}"})
 
 
@@ -1617,7 +1647,7 @@ def purchase_research_points():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     amount  = to_amount(payload.get("amount", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
@@ -1637,7 +1667,7 @@ def research_unlock():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     node_id = payload.get("nodeId","") or payload.get("nodeID","") or payload.get("itemID","")
     cost    = get_research_node_price(node_id)
     db      = get_db()
@@ -1691,8 +1721,10 @@ def purchase_upgrade():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload    = parse_rpc_payload(request)
+    payload    = rpc_fields(request)
     upgrade_id = payload.get("upgradeID","") or payload.get("upgradeId","")
+    if not upgrade_id:
+        return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
     db         = get_db()
     wallet     = fetch_wallet(user_id)
     upgrades_inv = read_storage(user_id, "user_inventory", "upgrades", {"upgrades": []})
@@ -1746,7 +1778,7 @@ def quests_complete():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"version": 1, "completed": []})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     quest_ids = payload.get("questOrStepIDs",[]) or payload.get("questIDs",[])
     db        = get_db()
     row       = db.execute("SELECT version, completed FROM quest_progress WHERE user_id = ?", (user_id,)).fetchone()
@@ -1781,7 +1813,7 @@ def daily_missions_get_schedule():
 
 @app.route("/v2/rpc/dailyMission.getData", methods=["POST", "GET"])
 def daily_missions_get_data():
-    payload     = parse_rpc_payload(request)
+    payload     = rpc_fields(request)
     mission_ids = payload.get("missionIDs", [])
     missions    = [{
         "id":                mid,
@@ -1799,7 +1831,7 @@ def daily_missions_get_progress():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"progress": []})})
-    payload  = parse_rpc_payload(request)
+    payload  = rpc_fields(request)
     date_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if "missionID" in payload and "progress" in payload:
         db = get_db()
@@ -1824,7 +1856,7 @@ def daily_missions_report_progress():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload    = parse_rpc_payload(request)
+    payload    = rpc_fields(request)
     mission_id = payload.get("missionID", "")
     progress   = payload.get("progress", "")
     completed  = payload.get("completed", False)
@@ -1844,7 +1876,7 @@ def daily_missions_collect_reward():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload    = parse_rpc_payload(request)
+    payload    = rpc_fields(request)
     mission_id = payload.get("missionID", "")
     date_key   = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     db         = get_db()
@@ -1882,7 +1914,7 @@ def scavenger_hunt_get_progress():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"itemIDs": [], "completed": False, "collected": False})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     hunt_id = payload.get("scavengerHuntID", "")
     db      = get_db()
     row     = db.execute("SELECT * FROM scavenger_hunt_progress WHERE user_id = ? AND hunt_id = ?", (user_id, hunt_id)).fetchone()
@@ -1900,7 +1932,7 @@ def scavenger_hunt_report_progress():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     hunt_id = payload.get("scavengerHuntID", "")
     item_id = payload.get("scavengerHuntItemID", "")
     db      = get_db()
@@ -1928,7 +1960,7 @@ def scavenger_hunt_collect_reward():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     hunt_id = payload.get("scavengerHuntID", "")
     db      = get_db()
     row     = db.execute("SELECT * FROM scavenger_hunt_progress WHERE user_id = ? AND hunt_id = ?", (user_id, hunt_id)).fetchone()
@@ -1963,7 +1995,7 @@ def promo_code_redeem():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     code    = payload.get("code", "").strip().upper()
     db      = get_db()
     if db.execute("SELECT * FROM promo_redemptions WHERE user_id = ? AND code = ?", (user_id, code)).fetchone():
@@ -2047,7 +2079,9 @@ def preferences_set():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": "{}"})
-    write_storage(user_id, "user_preferences", "settings", parse_rpc_payload(request))
+    payload = parse_rpc_payload(request)
+    if payload:
+        write_storage(user_id, "user_preferences", "settings", payload)
     return jsonify({"payload": "{}"})
 
 @app.route("/v2/rpc/preferences.getGameplayItems", methods=["GET", "POST"])
@@ -2062,7 +2096,9 @@ def preferences_set_gameplay_items():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": "{}"})
-    write_storage(user_id, "user_preferences", "gameplay_items", parse_rpc_payload(request))
+    payload = parse_rpc_payload(request)
+    if payload:
+        write_storage(user_id, "user_preferences", "gameplay_items", payload)
     return jsonify({"payload": "{}"})
 
 @app.route("/v2/rpc/preferences.getSkills", methods=["GET", "POST"])
@@ -2077,7 +2113,9 @@ def preferences_set_skills():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": "{}"})
-    write_storage(user_id, "user_preferences", "skills", parse_rpc_payload(request))
+    payload = parse_rpc_payload(request)
+    if payload:
+        write_storage(user_id, "user_preferences", "skills", payload)
     return jsonify({"payload": "{}"})
 
 
@@ -2123,7 +2161,7 @@ def private_room_get():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload = parse_rpc_payload(request)
+    payload = rpc_fields(request)
     db      = get_db()
     return jsonify({"payload": json.dumps(_build_room_response(db, payload.get("roomCode", "")))})
 
@@ -2132,7 +2170,7 @@ def private_room_purchase():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode","") or secrets.token_hex(4).upper()
     db        = get_db()
     db.execute("DELETE FROM private_rooms WHERE code = ? AND expires_at < ?", (room_code, int(time.time())))
@@ -2148,7 +2186,7 @@ def private_room_update_settings():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode", "")
     settings  = payload.get("settings", {})
     db        = get_db()
@@ -2168,7 +2206,7 @@ def private_room_add_member():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode", "")
     target_id = payload.get("targetUserID", "")
     db        = get_db()
@@ -2189,7 +2227,7 @@ def private_room_remove_member():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode", "")
     target_id = payload.get("targetUserID", "")
     db        = get_db()
@@ -2210,7 +2248,7 @@ def private_room_kick():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode", "")
     target_id = payload.get("targetUserID", "")
     clear     = payload.get("clear", False)
@@ -2233,7 +2271,7 @@ def private_room_ban():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    payload   = parse_rpc_payload(request)
+    payload   = rpc_fields(request)
     room_code = payload.get("roomCode", "")
     target_id = payload.get("targetUserID", "")
     clear     = payload.get("clear", False)
@@ -2268,12 +2306,17 @@ def report_user():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": "{}"})
-    payload   = parse_rpc_payload(request)
-    target_id = payload.get("targetUserID", "")
-    reason    = payload.get("reason", "")
+    payload   = rpc_fields(request)
+    target_id = payload.get("targetUserID", "")[:100]
+    reason    = payload.get("reason", "")[:500]
     db        = get_db()
-    db.execute("INSERT INTO user_reports (reporter_id, target_user_id, reason, created_at) VALUES (?, ?, ?, ?)",
-               (user_id, target_id, reason, int(time.time())))
+    if not target_id or target_id == user_id:
+        return jsonify({"payload": "{}"})
+    # Repeating a report that is still open doesn't add another one.
+    db.execute("""
+        INSERT INTO user_reports (reporter_id, target_user_id, reason, created_at) SELECT ?, ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM user_reports WHERE reporter_id = ? AND target_user_id = ? AND reason = ? AND handled = 0)
+    """, (user_id, target_id, reason, int(time.time()), user_id, target_id, reason))
     db.commit()
     return jsonify({"payload": "{}"})
 
@@ -2512,7 +2555,7 @@ def purchase_validate():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"valid": False, "newPurchase": False, "id": ""})})
-    payload        = parse_rpc_payload(request)
+    payload        = rpc_fields(request)
     product_id     = payload.get("product_id","") or payload.get("productId","") or payload.get("sku","") or payload.get("Sku","")
     transaction_id = payload.get("id","") or payload.get("transactionId","") or payload.get("transaction_id","") or payload.get("ID","") or secrets.token_hex(8)
     db             = get_db()
@@ -2548,7 +2591,7 @@ def add_user_to_dev_menu():
     if not secret_matches(request.headers.get("X-Dev-Secret", ""), DISCORD_DEV_SECRET):
         return jsonify({"error": "unauthorized"}), 401
     body = safe_json_body(request)
-    oculus_username = (body.get("oculus_username") or "").strip()
+    oculus_username = to_text(body.get("oculus_username")).strip()
     discord_id      = str(body.get("discord_id") or "").strip()
     if not oculus_username or not discord_id:
         return jsonify({"error": "missing oculus_username or discord_id"}), 400
@@ -2567,7 +2610,7 @@ def remove_user_from_dev_menu():
     if not secret_matches(request.headers.get("X-Dev-Secret", ""), DISCORD_DEV_SECRET):
         return jsonify({"error": "unauthorized"}), 401
     body = safe_json_body(request)
-    oculus_username = (body.get("oculus_username") or "").strip()
+    oculus_username = to_text(body.get("oculus_username")).strip()
     discord_id      = str(body.get("discord_id") or "").strip()
     if not oculus_username and not discord_id:
         return jsonify({"error": "missing oculus_username or discord_id"}), 400
@@ -2642,6 +2685,11 @@ def check_player():
     """Bans apply right away, even to players who are already logged in."""
     user_id = extract_uid_from_token()
     if not user_id:
+        return None
+    if not fetch_user(user_id):
+        # The account is gone, for example after a database reset. Log in again.
+        if not request.path.startswith(("/v2/account/authenticate/", "/v2/account/session/")):
+            return jsonify({"error": "unauthorized", "message": "Account not found, log in again"}), 401
         return None
     if active_ban(user_id):
         return ban_response(user_id), 403
@@ -2766,11 +2814,27 @@ def admin_players():
 
 @app.route("/admin/reports", methods=["GET"])
 def admin_reports():
+    """Open reports, newest first. reported_by counts the different players
+    with an open report against the same target."""
+    now  = int(time.time())
     rows = get_db().execute("""
-        SELECT r.id, r.reason, r.created_at, a.username AS reporter, t.username AS target, r.target_user_id
+        SELECT r.id, r.reason, r.created_at, a.username AS reporter, t.username AS target, r.target_user_id,
+               (SELECT COUNT(DISTINCT o.reporter_id) FROM user_reports o
+                WHERE o.target_user_id = r.target_user_id AND o.handled = 0) AS reported_by,
+               EXISTS (SELECT 1 FROM bans b WHERE b.user_id = r.target_user_id AND (b.expires_at = 0 OR b.expires_at > ?)) AS target_banned
         FROM user_reports r LEFT JOIN users a ON a.user_id = r.reporter_id LEFT JOIN users t ON t.user_id = r.target_user_id
-        ORDER BY r.id DESC LIMIT 100""").fetchall()
+        WHERE r.handled = 0 ORDER BY r.id DESC LIMIT 100""", (now,)).fetchall()
     return jsonify({"reports": [dict(r) for r in rows]})
+
+@app.route("/admin/reports/close", methods=["POST"])
+def admin_reports_close():
+    """Close every open report about a player once you've dealt with it."""
+    target = admin_target(safe_json_body(request))
+    if not target:
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
+    cur = get_db().execute("UPDATE user_reports SET handled = 1 WHERE target_user_id = ? AND handled = 0", (target["user_id"],))
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "closed": cur.rowcount})
 
 def add_sanction(table, unit, unit_seconds):
     """Ban or mute the player in the request. Returns (player, response)."""
@@ -2856,6 +2920,8 @@ def admin_promo():
     items = body.get("avatarItems") or []
     if isinstance(items, str):
         items = [i.strip() for i in items.split(",") if i.strip()]
+    if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+        return jsonify({"error": "avatarItems must be a list of item IDs"}), 400
     if not code:
         return jsonify({"error": "code is empty"}), 400
     unknown = [i for i in items if i not in AVATAR_ITEMS]
@@ -2912,6 +2978,7 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
         ("unban", "Unban", [("player", "Player name or ID")]),
         ("mute", "Voice mute", [("player", "Player name or ID"), ("reason", "Reason"), ("minutes", "Minutes (empty = forever)")]),
         ("unmute", "Voice unmute", [("player", "Player name or ID")]),
+        ("reports/close", "Close reports about a player", [("player", "Player name or ID")]),
         ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
         ("announce", "Announce", [("message", "Message to everyone")]),
         ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),

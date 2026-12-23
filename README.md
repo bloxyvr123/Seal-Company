@@ -9,7 +9,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - **Friends:** requests, accepting, removing, blocking and online status
 - **Notifications:** friend requests, gifts and announcements
 - **Daily login rewards** that grow with your streak
-- **Admin page** at `/admin`: ban and unban, voice mute, send gifts, make promo codes, announce, read reports
+- **Admin page** at `/admin`: ban and unban, voice mute, send gifts, make promo codes, announce, read and close player reports
 - **Status page** at `/` with leaderboards, plus `/api/status` and `/api/leaderboard/<board>` (`streak`, `quests`, `hard`, `soft`, `research`, `fish`)
 - **Economy switch:** unlimited money always, on weekends, or never
 - **Security fixes:** signed login tokens, dev endpoints closed by default, private room permissions, no negative prices
