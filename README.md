@@ -161,6 +161,7 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_DISCORD_DEV_SECRET` | Turns on `/AddUserToDevMenu` and `/RemoveUserFromDevMenu` |
 | `YAACC_DEBUG_WEBHOOK_URL` | Discord webhook that gets a feed of requests from `YAACC_DEV_IP` |
 | `YAACC_GAME_DATA_URL` | Only needed if you host `game-data-prod.zip` somewhere else |
+| `YAACC_CAPTURE_PLAYER` | Your own username, only while working out a new game version. See [Supporting other game versions](#supporting-other-game-versions) |
 | `YAACC_DATA_DIR` | Where the databases are kept. Defaults to the `Backend` folder |
 | `YAACC_JWT_SECRET` | Signs logins. Generated and saved to `.jwt_secret` if not set |
 
@@ -205,7 +206,7 @@ Photon then checks every few seconds (`MutePollInterval`). Banned players are si
 
 You need your own copy of Animal Company on Steam, [Python](https://www.python.org/downloads/) on your PC, and your server already running (steps 7 to 9).
 
-1. **Check the version.** This backend supports 1.60 - 1.75. Newer versions may not work.
+1. **Check the version.** This backend supports 1.60 - 1.75. The Steam version came out in May 2026, around 1.75, and updates itself, so a normal install is now much newer and may not work.
 2. **Find the game folder.** In Steam, right-click the game, then **Manage > Browse local files**. Copy the folder path.
 3. **Close the game**, then run the patcher from this repo with your folder and your server URL:
 
@@ -227,7 +228,7 @@ Good to know:
 - Steam updates undo the patch. Run it again afterwards, if the new version is still supported.
 - Go back to the official game before playing on official servers.
 - "The server URL wasn't found" means the folder is wrong, or that version stores the URL in a way the script can't patch.
-- The patcher only changes the server address. It doesn't get around Steam ownership or anti-cheat, so if the game refuses to run with changed files, it won't help.
+- The patcher only changes the server address. It doesn't get around Steam ownership or anti-cheat, so if the game refuses to run with changed files, it won't help. SteamDB lists Easy Anti-Cheat for this game, so that may well happen.
 - It also works on an unpacked Quest APK, in place of [step 3](#3-patch-the-server-url).
 
 ---
@@ -242,8 +243,28 @@ Good to know:
 
 This backend was made for 1.60 - 1.75. Other versions may ask for things it doesn't have yet. To find out what:
 
-1. Play on the version you want to support, using every feature you can.
-2. Open `/admin` and click **Game versions**. It shows which versions your players use, and every request the server didn't recognise, with the version and the names of the fields sent. What players actually sent is never saved.
+1. Set `YAACC_CAPTURE_PLAYER` to your own username and reload. Unsupported requests from you are then saved in full. For everyone else, only field names are saved.
+2. Play on the version you want to support, using every feature you can.
+3. Open `/admin` and click **Game versions**. It shows which versions your players use, and every request the server didn't recognise.
+4. To test what the game expects back, use **Set test reply** to choose the JSON an unsupported request answers with, then try again in the game. No code changes or reloads needed.
+5. Clear `YAACC_CAPTURE_PLAYER` when you're done.
+
+If a version needs its own game data, put it next to `backend.py` named after the version, like `game-data-1.98.zip`. Players on 1.98 and newer get that file, and older versions keep `game-data-prod.zip`. This needs the game to tell the server its version at login.
+
+### What newer versions added
+
+None of this is supported yet. It comes from Steam news, SteamDB and the fan wiki, so treat it as a guide.
+
+| Version | What the server would need |
+|---|---|
+| 1.77 | Canopy weekly challenges |
+| 1.81 | 28 new skill nodes |
+| 1.84 | Canopy VIP season: XP and a reward track |
+| 1.97 | BOSS membership |
+| 1.98 | Pets: Prisms, hatching, trade-ins |
+| 1.102 | Advent calendar, new Pet Shop |
+
+**Pets (1.98 and newer) don't work yet.** What the game sends and expects for them isn't publicly known, so it has to be worked out with the steps above.
 
 Those requests are the list of what to add. Requests the server does recognise can still behave differently between versions, so check that features really work in the game too.
 

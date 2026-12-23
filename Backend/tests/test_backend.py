@@ -416,3 +416,46 @@ def test_unsupported_calls_are_recorded_by_version(client):
     assert set(calls) == {"POST /v2/rpc/new.thing", "GET /v2/group"}
     rpc = calls["POST /v2/rpc/new.thing"]
     assert (rpc["client"], rpc["count"], rpc["fields"]) == ("1.90.3", 2, {"amount": "int", "note": "str"})
+
+
+def unsupported(client):
+    return {c["call"]: c for c in client.get("/admin/versions", headers=ADMIN).json["unsupportedCalls"]}
+
+
+def test_capture_only_the_chosen_player(client, monkeypatch):
+    monkeypatch.setattr(backend, "CAPTURE_PLAYER", "ann")
+    Player(client, "Ann").rpc("thing.a", {"pet": "from ann"})
+    Player(client, "Bob").rpc("thing.a", {"pet": "from bob"})
+    Player(client, "Bob").rpc("thing.b", {"pet": "from bob"})
+    calls = unsupported(client)
+    assert "from ann" in calls["POST /v2/rpc/thing.a"]["sample"]
+    assert calls["POST /v2/rpc/thing.b"]["sample"] == ""
+
+
+def test_test_replies(client):
+    p = Player(client, "Ann")
+    send = lambda rpc, reply: client.post("/admin/reply", json={"rpc": rpc, "reply": reply}, headers=ADMIN).status_code
+    assert p.rpc("new.thing") == {}
+    assert send("new.thing", '{"pets": [1]}') == 200
+    assert p.rpc("new.thing") == {"pets": [1]}
+    assert send("new.thing", "not json") == 400
+    assert send("store.buy", "{}") == 400
+    assert send("new.thing", "") == 200
+    assert p.rpc("new.thing") == {}
+
+
+def test_game_data_per_version(client, monkeypatch, tmp_path):
+    (tmp_path / "game-data-1.98.zip").write_bytes(b"new")
+    monkeypatch.setattr(backend, "SCRIPT_DIR", str(tmp_path))
+
+    def url(agent):
+        res = client.post("/v2/account/authenticate/custom?username=Ann", json={"id": "a", "vars": {"clientUserAgent": agent}})
+        boot = client.post("/v2/rpc/clientBootstrap", headers={"Authorization": f"Bearer {res.json['token']}"})
+        return json.loads(boot.json["payload"])["gameDataURL"]
+
+    assert url("MetaQuest 1.75.0.0000_a").endswith("/game-data-prod.zip")
+    assert url("MetaQuest 1.98.3.0000_a").endswith("/game-data-1.98.zip")
+    assert url("MetaQuest 1.102.0.0000_a").endswith("/game-data-1.98.zip")
+    assert url("strange").startswith("http")
+    assert client.get("/game-data-1.98.zip").data == b"new"
+    assert client.get("/game-data-1.50.zip").status_code == 404

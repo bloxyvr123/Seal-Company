@@ -156,6 +156,11 @@ def is_discord_dev(username):
 # from DEV_IP gets posted to DEBUG_WEBHOOK_URL as a Discord embed.
 DEBUG_WEBHOOK_ENABLED   = True
 
+# Your own username or user ID. While set, unsupported requests from that player
+# are saved in full, to work out what a new game version sends. Leave it empty
+# normally, and never set it to someone else.
+CAPTURE_PLAYER          = env("CAPTURE_PLAYER")
+
 # ---- Currency / economy settings ---------------------------------------
 # When players get unlimited money and research:
 #   "always"  - all the time (default)
@@ -445,7 +450,12 @@ def init_db():
             fields    TEXT NOT NULL,
             count     INTEGER NOT NULL DEFAULT 1,
             last_seen INTEGER NOT NULL,
+            sample    TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (client, call)
+        );
+        CREATE TABLE IF NOT EXISTS test_replies (
+            rpc     TEXT PRIMARY KEY,
+            payload TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS login_streaks (
             user_id  TEXT PRIMARY KEY,
@@ -454,18 +464,15 @@ def init_db():
             best     INTEGER NOT NULL
         );
     """)
-    try:
-        cur.execute("SELECT fish_currency FROM wallets LIMIT 1")
-    except sqlite3.OperationalError:
-        cur.execute("ALTER TABLE wallets ADD COLUMN fish_currency INTEGER NOT NULL DEFAULT 0")
-    try:
-        cur.execute("SELECT handled FROM user_reports LIMIT 1")
-    except sqlite3.OperationalError:
-        cur.execute("ALTER TABLE user_reports ADD COLUMN handled INTEGER NOT NULL DEFAULT 0")
-    try:
-        cur.execute("SELECT client FROM activity LIMIT 1")
-    except sqlite3.OperationalError:
-        cur.execute("ALTER TABLE activity ADD COLUMN client TEXT NOT NULL DEFAULT ''")
+    # Columns added after a table first shipped.
+    for table, column, kind in (
+        ("wallets",           "fish_currency", "INTEGER NOT NULL DEFAULT 0"),
+        ("user_reports",      "handled",       "INTEGER NOT NULL DEFAULT 0"),
+        ("activity",          "client",        "TEXT NOT NULL DEFAULT ''"),
+        ("unsupported_calls", "sample",        "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if column not in {row[1] for row in cur.execute(f"PRAGMA table_info({table})")}:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     conn.commit()
     conn.close()
 
@@ -839,21 +846,43 @@ AVATAR_ITEMS   = None
 RESEARCH_PRICES = {}
 UPGRADES       = {}
 
+def versioned_game_data():
+    """Extra data files named like game-data-1.98.zip, as {(1, 98): path}."""
+    found = {}
+    for name in os.listdir(SCRIPT_DIR):
+        match = re.fullmatch(r"game-data-(\d+)\.(\d+)\.zip", name)
+        if match:
+            found[int(match[1]), int(match[2])] = os.path.join(SCRIPT_DIR, name)
+    return found
+
+def game_data_for(version):
+    """Data file for a game version: the newest one that isn't newer than the
+    game, or game-data-prod.zip."""
+    parts = version.split(".")
+    if len(parts) < 2:
+        return GAME_DATA_PATH
+    files  = versioned_game_data()
+    usable = [v for v in files if v <= (int(parts[0]), int(parts[1]))]
+    return files[max(usable)] if usable else GAME_DATA_PATH
+
 def _load_json(filename):
-    """Read one economy file. The copy in game-data-prod.zip is what players
-    download, so it wins; the loose file only adds entries the zip lacks."""
-    loose = zipped = None
-    path  = os.path.join(SCRIPT_DIR, filename)
+    """Read one economy file. The copies in the game data zips are what players
+    download, so they win; the loose file only adds entries the zips lack.
+    Where versions disagree, game-data-prod.zip wins."""
+    sources = []
+    path    = os.path.join(SCRIPT_DIR, filename)
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            loose = json.load(f)
-    if os.path.exists(GAME_DATA_PATH):
-        with zipfile.ZipFile(GAME_DATA_PATH) as z:
-            if filename in z.namelist():
-                zipped = json.loads(z.read(filename))
-    if isinstance(loose, list) and isinstance(zipped, list):
-        return list({**{e["id"]: e for e in loose}, **{e["id"]: e for e in zipped}}.values())
-    return loose if zipped is None else zipped
+            sources.append(json.load(f))
+    extra = versioned_game_data()
+    for zip_path in [extra[v] for v in sorted(extra)] + [GAME_DATA_PATH]:
+        if os.path.exists(zip_path):
+            with zipfile.ZipFile(zip_path) as z:
+                if filename in z.namelist():
+                    sources.append(json.loads(z.read(filename)))
+    if sources and all(isinstance(source, list) for source in sources):
+        return list({entry["id"]: entry for source in sources for entry in source}.values())
+    return sources[-1] if sources else None
 
 def load_items_catalog():
     global ITEMS_CATALOG, RESEARCH_NODES, AVATAR_ITEMS
@@ -2664,6 +2693,8 @@ def client_bootstrap():
     scheme   = request.headers.get("X-Forwarded-Proto", request.scheme)
     today    = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    user_id   = extract_uid_from_token()
+    data_file = os.path.basename(game_data_for(game_version(player_client(user_id)) if user_id else ""))
     payload  = {
         "attestResult":          "Valid",
         "attestTokenExpiresAt":  now + 36000,
@@ -2674,13 +2705,18 @@ def client_bootstrap():
         "dailyMissions":         ["daily_reward", "daily_sell_items", "daily_kill_monsters"],
         "dailyMissionResetTime": int(tomorrow.timestamp()),
         "vrPresence": {"roomCode": "", "gameMode": 0, "appearOffline": False, "clientVersion": "", "photonVersion": ""},
-        "gameDataURL":           GAME_DATA_URL or f"{scheme}://{request.host}/game-data-prod.zip",
+        "gameDataURL":           GAME_DATA_URL or f"{scheme}://{request.host}/{data_file}",
     }
     return jsonify({"payload": json.dumps(payload)})
 
 @app.route("/game-data-prod.zip", methods=["GET"])
 def game_data_prod():
     return send_file(GAME_DATA_PATH, mimetype="application/zip")
+
+@app.route("/game-data-<int:major>.<int:minor>.zip", methods=["GET"])
+def game_data_versioned(major, minor):
+    path = versioned_game_data().get((major, minor))
+    return send_file(path, mimetype="application/zip") if path else (jsonify({"error": "not found"}), 404)
 
 
 # +-------------------------------------------------------------------------+
@@ -2729,20 +2765,25 @@ MAX_UNSUPPORTED_CALLS = 1000
 
 def log_unsupported_call():
     """Remember something the game asked for that this server doesn't have.
-    Only field names and types are kept, never what players sent."""
+    Only field names and types are kept, never what players sent, except for
+    the one player named in CAPTURE_PLAYER."""
     user_id = extract_uid_from_token()
     client  = game_version(player_client(user_id)) if user_id else "unknown"
     call    = f"{request.method} {request.path[:200]}"
     fields  = json.dumps({k[:50]: type(v).__name__ for k, v in list(parse_rpc_payload(request).items())[:30]})
+    user    = fetch_user(user_id) if user_id and CAPTURE_PLAYER else None
+    capture = user and CAPTURE_PLAYER.lower() in (user["user_id"], user["username"].lower())
+    sample  = request.get_data(as_text=True)[:4000] if capture else ""
     db      = get_db()
     now     = int(time.time())
     db.execute("""
-        INSERT INTO unsupported_calls (client, call, fields, last_seen) SELECT ?, ?, ?, ?
+        INSERT INTO unsupported_calls (client, call, fields, last_seen, sample) SELECT ?, ?, ?, ?, ?
         WHERE (SELECT COUNT(*) FROM unsupported_calls) < ?
            OR EXISTS (SELECT 1 FROM unsupported_calls WHERE client = ? AND call = ?)
         ON CONFLICT(client, call) DO UPDATE SET
-            count = count + 1, last_seen = excluded.last_seen, fields = excluded.fields
-    """, (client, call, fields, now, MAX_UNSUPPORTED_CALLS, client, call))
+            count = count + 1, last_seen = excluded.last_seen, fields = excluded.fields,
+            sample = CASE WHEN excluded.sample = '' THEN sample ELSE excluded.sample END
+    """, (client, call, fields, now, sample, MAX_UNSUPPORTED_CALLS, client, call))
     db.commit()
     print(f"[UNSUPPORTED] version={client} {call} fields={fields}")
 
@@ -2916,7 +2957,36 @@ def admin_versions():
         version = game_version(row["client"])
         players[version] = players.get(version, 0) + 1
     calls = db.execute("SELECT * FROM unsupported_calls ORDER BY count DESC LIMIT 200").fetchall()
-    return jsonify({"playersByVersion": players, "unsupportedCalls": [{**dict(c), "fields": json.loads(c["fields"])} for c in calls]})
+    replies = {row["rpc"]: json.loads(row["payload"]) for row in db.execute("SELECT * FROM test_replies").fetchall()}
+    return jsonify({"playersByVersion": players, "testReplies": replies, "unsupportedCalls": [{**dict(c), "fields": json.loads(c["fields"])} for c in calls]})
+
+@app.route("/admin/reply", methods=["POST"])
+def admin_reply():
+    """Choose what an unsupported RPC answers, to find out what the game
+    expects without changing code. An empty reply removes it."""
+    body = safe_json_body(request)
+    rpc  = to_text(body.get("rpc")).strip().removeprefix("/v2/rpc/")
+    text = to_text(body.get("reply")).strip()
+    if not rpc:
+        return jsonify({"error": "rpc is empty"}), 400
+    try:
+        known = app.url_map.bind("").match(f"/v2/rpc/{rpc}", method="POST")[0] != "rpc_catchall"
+    except Exception:
+        known = True
+    if known:
+        return jsonify({"error": "The server already handles that one"}), 400
+    db = get_db()
+    if not text:
+        db.execute("DELETE FROM test_replies WHERE rpc = ?", (rpc,))
+        db.commit()
+        return jsonify({"ok": True, "rpc": rpc, "reply": None})
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        return jsonify({"error": "The reply must be valid JSON"}), 400
+    db.execute("INSERT OR REPLACE INTO test_replies (rpc, payload) VALUES (?, ?)", (rpc, json.dumps(reply)))
+    db.commit()
+    return jsonify({"ok": True, "rpc": rpc, "reply": reply})
 
 def add_sanction(table, unit, unit_seconds):
     """Ban or mute the player in the request. Returns (player, response)."""
@@ -3066,6 +3136,7 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
         ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),
                                       ("avatarItems", "Avatar item IDs, comma separated"), ("maxRedemptions", "Max uses (empty = no limit)")]),
         ("promo/disable", "Disable promo code", [("code", "Code")]),
+        ("reply", "Set test reply", [("rpc", "Unsupported RPC name"), ("reply", "JSON to answer with (empty = remove)")]),
     ])
 
 
@@ -3076,7 +3147,8 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
 @app.route("/v2/rpc/<path:rpc_id>", methods=["GET", "POST"])
 def rpc_catchall(rpc_id):
     log_unsupported_call()
-    return jsonify({"payload": "{}"})
+    reply = get_db().execute("SELECT payload FROM test_replies WHERE rpc = ?", (rpc_id,)).fetchone()
+    return jsonify({"payload": reply["payload"] if reply else "{}"})
 
 @app.route("/debug", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 def debug_endpoint():
