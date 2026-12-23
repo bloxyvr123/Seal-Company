@@ -21,7 +21,9 @@ import sqlite3
 import hashlib
 import hmac
 import os
+import re
 import threading
+import zipfile
 import requests as http_requests
 from datetime import datetime, timezone, timedelta
 import pytz
@@ -434,7 +436,16 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS activity (
             user_id   TEXT PRIMARY KEY,
-            last_seen INTEGER NOT NULL
+            last_seen INTEGER NOT NULL,
+            client    TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS unsupported_calls (
+            client    TEXT NOT NULL,
+            call      TEXT NOT NULL,
+            fields    TEXT NOT NULL,
+            count     INTEGER NOT NULL DEFAULT 1,
+            last_seen INTEGER NOT NULL,
+            PRIMARY KEY (client, call)
         );
         CREATE TABLE IF NOT EXISTS login_streaks (
             user_id  TEXT PRIMARY KEY,
@@ -451,6 +462,10 @@ def init_db():
         cur.execute("SELECT handled FROM user_reports LIMIT 1")
     except sqlite3.OperationalError:
         cur.execute("ALTER TABLE user_reports ADD COLUMN handled INTEGER NOT NULL DEFAULT 0")
+    try:
+        cur.execute("SELECT client FROM activity LIMIT 1")
+    except sqlite3.OperationalError:
+        cur.execute("ALTER TABLE activity ADD COLUMN client TEXT NOT NULL DEFAULT ''")
     conn.commit()
     conn.close()
 
@@ -560,14 +575,14 @@ def _sign(data):
     digest = hmac.new(JWT_SECRET, data.encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
-def make_jwt(user_id, username, refresh=False):
+def make_jwt(user_id, username, refresh=False, client=""):
     now = int(time.time())
     header  = {"alg": "HS256", "typ": "JWT"}
     payload = {
         "tid": secrets.token_hex(16),
         "uid": user_id,
         "usn": username,
-        "vrs": {"clientUserAgent": "MetaQuest 1.61.2.0000_5edcbd98", "loginType": "meta_quest"},
+        "vrs": {"clientUserAgent": client or "MetaQuest 1.61.2.0000_5edcbd98", "loginType": "meta_quest"},
         "exp": now + (REFRESH_TOKEN_SECONDS if refresh else ACCESS_TOKEN_SECONDS),
         "iat": now,
     }
@@ -605,9 +620,10 @@ def display_name(username):
 
 def session_response(user_id, username):
     display = display_name(username)
+    client  = player_client(user_id)
     return jsonify({
-        "token":         make_jwt(user_id, display),
-        "refresh_token": make_jwt(user_id, display, refresh=True),
+        "token":         make_jwt(user_id, display, client=client),
+        "refresh_token": make_jwt(user_id, display, refresh=True, client=client),
     })
 
 def to_amount(value):
@@ -824,11 +840,20 @@ RESEARCH_PRICES = {}
 UPGRADES       = {}
 
 def _load_json(filename):
-    path = os.path.join(SCRIPT_DIR, filename)
-    if not os.path.exists(path):
-        return None
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    """Read one economy file. The copy in game-data-prod.zip is what players
+    download, so it wins; the loose file only adds entries the zip lacks."""
+    loose = zipped = None
+    path  = os.path.join(SCRIPT_DIR, filename)
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            loose = json.load(f)
+    if os.path.exists(GAME_DATA_PATH):
+        with zipfile.ZipFile(GAME_DATA_PATH) as z:
+            if filename in z.namelist():
+                zipped = json.loads(z.read(filename))
+    if isinstance(loose, list) and isinstance(zipped, list):
+        return list({**{e["id"]: e for e in loose}, **{e["id"]: e for e in zipped}}.values())
+    return loose if zipped is None else zipped
 
 def load_items_catalog():
     global ITEMS_CATALOG, RESEARCH_NODES, AVATAR_ITEMS
@@ -849,14 +874,8 @@ def load_items_catalog():
     else:
         RESEARCH_NODES = {}
 
-    avatar_path = ITEMS_PATH.replace("items.json", "econ_avatar_items.json")
-    if os.path.exists(avatar_path):
-        with open(avatar_path, "r") as f:
-            avatar_list  = json.load(f)
-            AVATAR_ITEMS = {item["id"]: item for item in avatar_list}
-            print(f"[INIT] Loaded {len(AVATAR_ITEMS)} avatar items")
-    else:
-        AVATAR_ITEMS = {}
+    AVATAR_ITEMS = {item["id"]: item for item in _load_json("econ_avatar_items.json") or []}
+    print(f"[INIT] Loaded {len(AVATAR_ITEMS)} avatar items")
 
 def get_avatar_item_price(item_id):
     if AVATAR_ITEMS and item_id in AVATAR_ITEMS:
@@ -936,6 +955,7 @@ def _authenticate(custom_id, username):
 
     grant_login_reward(user_id)
     touch_activity(user_id)
+    remember_client(user_id)
     return user_id, session_response(user_id, username), 200
 
 def login_username(custom_id):
@@ -2548,6 +2568,15 @@ IAP_REWARD_TABLE = {
     "VALENTINES_BUNDLE_B":          {"hard": 2200, "avatarItems": ["outfit_valentines_suit","acc_fit_business_suit_heartsuit","acc_mouthcorner_rose"]},
 }
 
+# The game data knows every pack, so it overrides the list above.
+for _product in _load_json("econ_products.json") or []:
+    IAP_REWARD_TABLE[_product["id"]] = {
+        "soft":        _product.get("rewardSoft", 0),
+        "hard":        _product.get("rewardHard", 0),
+        "research":    _product.get("rewardResearchPoints", 0),
+        "avatarItems": _product.get("rewardAvatarItemsFlat") or _product.get("rewardAvatarItems") or [],
+    }
+
 @app.route("/v2/rpc/purchase.validate",            methods=["POST", "GET"])
 @app.route("/v2/rpc/purchase.metaQuest",           methods=["POST", "GET"])
 @app.route("/v2/rpc/purchase.validateMetaQuest",   methods=["POST", "GET"])
@@ -2680,6 +2709,49 @@ def touch_activity(user_id):
                    "ON CONFLICT(user_id) DO UPDATE SET last_seen = excluded.last_seen", (user_id, now))
         db.commit()
 
+def remember_client(user_id):
+    """Save which game version a player uses, like "MetaQuest 1.61.2.0000_5edcbd98"."""
+    vars_  = safe_json_body(request).get("vars")
+    client = to_text(vars_.get("clientUserAgent")) if isinstance(vars_, dict) else ""
+    if client:
+        get_db().execute("UPDATE activity SET client = ? WHERE user_id = ?", (client[:100], user_id))
+        get_db().commit()
+
+def player_client(user_id):
+    row = get_db().execute("SELECT client FROM activity WHERE user_id = ?", (user_id,)).fetchone()
+    return row["client"] if row else ""
+
+def game_version(client):
+    match = re.search(r"\b\d+\.\d+(\.\d+)?", client)
+    return match[0] if match else "unknown"
+
+MAX_UNSUPPORTED_CALLS = 1000
+
+def log_unsupported_call():
+    """Remember something the game asked for that this server doesn't have.
+    Only field names and types are kept, never what players sent."""
+    user_id = extract_uid_from_token()
+    client  = game_version(player_client(user_id)) if user_id else "unknown"
+    call    = f"{request.method} {request.path[:200]}"
+    fields  = json.dumps({k[:50]: type(v).__name__ for k, v in list(parse_rpc_payload(request).items())[:30]})
+    db      = get_db()
+    now     = int(time.time())
+    db.execute("""
+        INSERT INTO unsupported_calls (client, call, fields, last_seen) SELECT ?, ?, ?, ?
+        WHERE (SELECT COUNT(*) FROM unsupported_calls) < ?
+           OR EXISTS (SELECT 1 FROM unsupported_calls WHERE client = ? AND call = ?)
+        ON CONFLICT(client, call) DO UPDATE SET
+            count = count + 1, last_seen = excluded.last_seen, fields = excluded.fields
+    """, (client, call, fields, now, MAX_UNSUPPORTED_CALLS, client, call))
+    db.commit()
+    print(f"[UNSUPPORTED] version={client} {call} fields={fields}")
+
+@app.after_request
+def catch_missing_endpoints(response):
+    if response.status_code in (404, 405) and request.url_rule is None and request.path.startswith(("/v1/", "/v2/", "/api/v")):
+        log_unsupported_call()
+    return response
+
 @app.before_request
 def check_player():
     """Bans apply right away, even to players who are already logged in."""
@@ -2804,7 +2876,7 @@ PLAYER_NOT_FOUND = "Player not found, or several players share that name. Use th
 def admin_players():
     rows = get_db().execute("""
         SELECT u.user_id, u.username, u.create_time, w.soft_currency, w.hard_currency, w.research_points,
-               a.last_seen, (b.user_id IS NOT NULL) AS banned, (m.user_id IS NOT NULL) AS voice_muted
+               a.last_seen, a.client, (b.user_id IS NOT NULL) AS banned, (m.user_id IS NOT NULL) AS voice_muted
         FROM users u LEFT JOIN wallets w USING (user_id) LEFT JOIN activity a USING (user_id)
         LEFT JOIN bans b ON b.user_id = u.user_id AND (b.expires_at = 0 OR b.expires_at > ?)
         LEFT JOIN voice_mutes m ON m.user_id = u.user_id AND (m.expires_at = 0 OR m.expires_at > ?)
@@ -2835,6 +2907,16 @@ def admin_reports_close():
     cur = get_db().execute("UPDATE user_reports SET handled = 1 WHERE target_user_id = ? AND handled = 0", (target["user_id"],))
     get_db().commit()
     return jsonify({"ok": True, "player": target["username"], "closed": cur.rowcount})
+
+@app.route("/admin/versions", methods=["GET"])
+def admin_versions():
+    """Which game versions players use, and what they need that's missing."""
+    db, players = get_db(), {}
+    for row in db.execute("SELECT client FROM activity").fetchall():
+        version = game_version(row["client"])
+        players[version] = players.get(version, 0) + 1
+    calls = db.execute("SELECT * FROM unsupported_calls ORDER BY count DESC LIMIT 200").fetchall()
+    return jsonify({"playersByVersion": players, "unsupportedCalls": [{**dict(c), "fields": json.loads(c["fields"])} for c in calls]})
 
 def add_sanction(table, unit, unit_seconds):
     """Ban or mute the player in the request. Returns (player, response)."""
@@ -2951,7 +3033,7 @@ def admin_page():
 <h1>{{ name }} admin</h1>
 {% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
 <label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
-<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button></p>
+<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button></p>
 <pre id="out" aria-live="polite">Enter the secret, then pick something.</pre>
 {% for path, title, fields in forms %}<form data-post="{{ path }}"><fieldset><legend>{{ title }}</legend>
 {% for f, label in fields %}<label>{{ label }}<br><input name="{{ f }}"></label><br>{% endfor %}
@@ -2993,7 +3075,7 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
 
 @app.route("/v2/rpc/<path:rpc_id>", methods=["GET", "POST"])
 def rpc_catchall(rpc_id):
-    print(f"[RPC] Unhandled: {rpc_id} body={request.get_data(as_text=True)[:300]}")
+    log_unsupported_call()
     return jsonify({"payload": "{}"})
 
 @app.route("/debug", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])

@@ -31,6 +31,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - [9. Set up your Photon custom auth server](#9-set-up-your-photon-custom-auth-server)
 - [10. Steam (PC) setup](#10-steam-pc-setup)
 - [Known limits](#known-limits)
+- [Supporting other game versions](#supporting-other-game-versions)
 - [Running the tests](#running-the-tests)
 - [Troubleshooting](#troubleshooting)
 
@@ -236,6 +237,17 @@ Good to know:
 - Logins trust the username the game sends, like the original backend. Someone with a modified client can log in as another player if they know the name, including anyone given the dev menu by username. Admin is not affected because it uses its own password.
 - Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account. Set `YAACC_STEAM_LINK_BY_IP` to `0` to keep Steam and Quest accounts fully separate, even when the names match. Steam accounts made before you switch start fresh.
 - Bans and voice mutes only reach Photon if the game sends its login token to the Photon auth endpoint, which has not been confirmed. A ban also doesn't remove someone already in a room.
+
+## Supporting other game versions
+
+This backend was made for 1.60 - 1.75. Other versions may ask for things it doesn't have yet. To find out what:
+
+1. Play on the version you want to support, using every feature you can.
+2. Open `/admin` and click **Game versions**. It shows which versions your players use, and every request the server didn't recognise, with the version and the names of the fields sent. What players actually sent is never saved.
+
+Those requests are the list of what to add. Requests the server does recognise can still behave differently between versions, so check that features really work in the game too.
+
+Item, pack, skill and upgrade data is read from `game-data-prod.zip`, the same file players download, so the two always match.
 
 ## Running the tests
 

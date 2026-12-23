@@ -383,3 +383,36 @@ def test_owned_items_are_not_charged_again(client, economy):
     item = "acc_ear_l_earring_banana"
     assert p.rpc("purchase.avatarItems", {"itemIDs": [item, item]})["wallet"] == before
     assert p.rpc("store.buyAvatar", {"itemId": item, "price": 400})["wallet"] == before
+
+
+def test_server_and_player_game_data_match(client, economy):
+    import zipfile
+    with zipfile.ZipFile(backend.GAME_DATA_PATH) as z:
+        items = {i["id"]: i for i in json.loads(z.read("econ_avatar_items.json"))}
+        products = json.loads(z.read("econ_products.json"))
+    assert all(backend.AVATAR_ITEMS[i] == item for i, item in items.items())
+    assert {p["id"] for p in products} <= set(backend.IAP_REWARD_TABLE)
+    p = Player(client, "Ann")
+    before = p.wallet()["hardCurrency"]
+    for _ in range(2):
+        p.rpc("purchase.validate", {"product_id": "BATTLE_SHARK", "id": "t1"})
+    assert p.wallet()["hardCurrency"] == before + 10000
+
+
+def test_unsupported_calls_are_recorded_by_version(client):
+    agent = "MetaQuest 1.90.3.0000_abc"
+    res = client.post("/v2/account/authenticate/custom?username=Ann", json={"id": "a", "vars": {"clientUserAgent": agent}})
+    token = res.json["token"]
+    assert json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "=="))["vrs"]["clientUserAgent"] == agent
+    headers = {"Authorization": f"Bearer {token}"}
+    for _ in range(2):
+        client.post("/v2/rpc/new.thing", headers=headers, json={"payload": json.dumps({"amount": 5, "note": "private words"})})
+    client.get("/v2/group", headers=headers)
+    client.get("/wp-login.php")
+    res = client.get("/admin/versions", headers=ADMIN)
+    assert b"private words" not in res.data
+    assert res.json["playersByVersion"] == {"1.90.3": 1}
+    calls = {c["call"]: c for c in res.json["unsupportedCalls"]}
+    assert set(calls) == {"POST /v2/rpc/new.thing", "GET /v2/group"}
+    rpc = calls["POST /v2/rpc/new.thing"]
+    assert (rpc["client"], rpc["count"], rpc["fields"]) == ("1.90.3", 2, {"amount": "int", "note": "str"})
