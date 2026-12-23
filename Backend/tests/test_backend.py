@@ -459,3 +459,55 @@ def test_game_data_per_version(client, monkeypatch, tmp_path):
     assert url("strange").startswith("http")
     assert client.get("/game-data-1.98.zip").data == b"new"
     assert client.get("/game-data-1.50.zip").status_code == 404
+
+
+def attest(player, monkeypatch, state, **details):
+    """Run the whole attestation exchange with a stand-in for Meta's answer."""
+    start = player.rpc("attest.start")
+    now = backend.time.time()
+    claims = {"request_details": {"nonce": start["nonce"], "exp": now + 86400, "timestamp": now, **details},
+              "app_state": {"app_integrity_state": "NotRecognized"},
+              "device_state": {"device_integrity_state": state}}
+    monkeypatch.setattr(backend, "_verify_meta_token", lambda token: (True, claims))
+    send = lambda: player.rpc("attest.check", {"attestID": start["attestID"], "attestData": "token"})
+    first = send()["isValid"]
+    assert not send()["isValid"], "an answer must only work once"
+    return first
+
+
+def headset(client, name):
+    return next(p["headset"] for p in client.get("/admin/players", headers=ADMIN).json["players"] if p["username"] == name)
+
+
+def test_root_check_log_mode(client, monkeypatch):
+    p = Player(client, "Ann")
+    assert headset(client, "Ann") == "not checked"
+    assert attest(p, monkeypatch, "NotTrusted")
+    assert headset(client, "Ann") == "unlocked or modified system"
+    assert attest(p, monkeypatch, "Basic") and headset(client, "Ann") == "possibly rooted"
+    assert p.call("GET", "/v2/account").status_code == 200
+
+
+def test_root_check_block_mode(client, monkeypatch):
+    monkeypatch.setattr(backend, "ROOT_CHECK", "block")
+    p = Player(client, "Ann")
+    status = lambda: p.call("GET", "/v2/account").status_code
+    assert not attest(p, monkeypatch, "Basic") and status() == 403
+    assert attest(p, monkeypatch, "Advanced") and status() == 200
+    assert not attest(p, monkeypatch, "NotTrusted") and status() == 403
+    photon = lambda: client.post("/v2/auth/photon", query_string={"token": p.session["token"]}).json["ResultCode"]
+    assert photon() == 2
+    Player(client, "Ann")  # logging in still works, and doesn't lift the block
+    assert status() == 403
+    client.post("/admin/headset/allow", json={"player": "Ann"}, headers=ADMIN)
+    assert status() == 200 and photon() == 1 and attest(p, monkeypatch, "NotTrusted")
+    client.post("/admin/headset/reset", json={"player": "Ann"}, headers=ADMIN)
+    assert status() == 403
+    assert attest(p, monkeypatch, "Advanced") and status() == 200
+
+
+def test_bad_attestation_changes_nothing(client, monkeypatch):
+    p = Player(client, "Ann")
+    assert not attest(p, monkeypatch, "Advanced", nonce="wrong")
+    assert not attest(p, monkeypatch, "Advanced", exp=1)
+    assert headset(client, "Ann") == "not checked"

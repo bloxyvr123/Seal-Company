@@ -30,6 +30,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - [8. Configure your server settings](#8-configure-your-server-settings)
 - [9. Set up your Photon custom auth server](#9-set-up-your-photon-custom-auth-server)
 - [10. Steam (PC) setup](#10-steam-pc-setup)
+- [Root detector (Quest)](#root-detector-quest)
 - [Known limits](#known-limits)
 - [Supporting other game versions](#supporting-other-game-versions)
 - [Running the tests](#running-the-tests)
@@ -153,7 +154,8 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_OWNER_USERNAME` | Your username, shown with an `[OWNER]` tag |
 | `YAACC_UNLIMITED_MODE` | `always` (default), `weekend` or `never` |
 | `YAACC_PHOTON_APP_ID`, `YAACC_PHOTON_VOICE_APP_ID` | Your Photon app IDs |
-| `YAACC_META_ACCESS_TOKEN` | Used for Meta attestation |
+| `YAACC_META_ACCESS_TOKEN` | Used for Meta attestation and the [root detector](#root-detector-quest) |
+| `YAACC_ROOT_CHECK` | `log` (default) shows headset results on `/admin`. `block` also keeps rooted headsets out |
 | `YAACC_DEV_IP` | The IP that gets the in-game dev menu. Empty means nobody |
 | `YAACC_DEV_USERNAMES` | Comma separated names that get all research unlocked |
 | `YAACC_BANNED_USERNAMES`, `YAACC_BANNED_IPS` | Comma separated permanent blocks |
@@ -232,6 +234,29 @@ Good to know:
 - It also works on an unpacked Quest APK, in place of [step 3](#3-patch-the-server-url).
 
 ---
+
+## Root detector (Quest)
+
+Meta can tell your server whether a headset is trusted. The answer comes from Meta, not from the game, so players can't simply fake it.
+
+1. Set `YAACC_META_ACCESS_TOKEN` to your Meta app's access token.
+2. Play normally, then open `/admin` and click **Players**. Each player has a `headset` result (see below).
+3. Once your own headset and your friends' show `ok`, set `YAACC_ROOT_CHECK` to `block`.
+
+| `headset` | Meta's name | Meaning | With `block` |
+|---|---|---|---|
+| `ok` | `Advanced` | Locked bootloader, valid system, no signs of tampering | Allowed |
+| `possibly rooted` | `Basic` | Valid system, but other checks failed, which can mean root | Blocked |
+| `unlocked or modified system` | `NotTrusted` | Unlocked bootloader or invalid system | Blocked |
+| `not checked` | | No result yet | Allowed |
+
+If someone is blocked by mistake, use **Allow rooted headset** on `/admin`. A headset that later passes the check is let back in automatically.
+
+What it can't do:
+
+- It only works if the game sends its attestation while logged in. `not checked` means that hasn't happened. Those players are **not** blocked, so a modified game that skips the check gets through.
+- It doesn't work for Steam players.
+- It says nothing about whether the game itself was modified. Meta reports that too, but a repacked game always fails it, so it's ignored.
 
 ## Known limits
 

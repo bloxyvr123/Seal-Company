@@ -156,6 +156,12 @@ def is_discord_dev(username):
 # from DEV_IP gets posted to DEBUG_WEBHOOK_URL as a Discord embed.
 DEBUG_WEBHOOK_ENABLED   = True
 
+# What to do about rooted or tampered Quest headsets, as reported by Meta's
+# attestation (needs META_ACCESS_TOKEN):
+#   "log"   - only show the result on the /admin player list (default)
+#   "block" - also stop those players from using the server
+ROOT_CHECK              = env("ROOT_CHECK", "log").lower()
+
 # Your own username or user ID. While set, unsupported requests from that player
 # are saved in full, to work out what a new game version sends. Leave it empty
 # normally, and never set it to someone else.
@@ -452,6 +458,17 @@ def init_db():
             last_seen INTEGER NOT NULL,
             sample    TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (client, call)
+        );
+        CREATE TABLE IF NOT EXISTS attest_nonces (
+            attest_id  TEXT PRIMARY KEY,
+            nonce      TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS device_checks (
+            user_id    TEXT PRIMARY KEY,
+            integrity  TEXT NOT NULL DEFAULT '',
+            checked_at INTEGER NOT NULL DEFAULT 0,
+            allowed    INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS test_replies (
             rpc     TEXT PRIMARY KEY,
@@ -1076,6 +1093,8 @@ def photon_auth():
     user_id = photon_player()
     if user_id and active_ban(user_id):
         return jsonify({"ResultCode": 2, "Message": f"You have been banned from {SERVER_NAME}."})
+    if user_id and root_blocked(user_id):
+        return jsonify({"ResultCode": 2, "Message": ROOT_MESSAGE})
     return jsonify({
         "ResultCode":    1,
         "Message":       "Authentication successful",
@@ -1104,14 +1123,47 @@ def voice_mutes():
 # ✦  ATTESTATION                                                           ✦
 # +-------------------------------------------------------------------------+
 
-_attest_nonces      = {}
-_attest_nonces_lock = threading.Lock()
+# What Meta's device_integrity_state values mean.
+HEADSET_STATES = {
+    "Advanced":   "ok",
+    "Basic":      "possibly rooted",               # clean system image, but later checks failed
+    "NotTrusted": "unlocked or modified system",
+}
+ROOTED_STATES = ("Basic", "NotTrusted")
 
-def _cleanup_nonces():
-    cutoff  = int(time.time()) - 300
-    expired = [k for k, v in _attest_nonces.items() if v["created_at"] < cutoff]
-    for k in expired:
-        del _attest_nonces[k]
+def new_attest_challenge():
+    """Kept in the database so any worker process can check the answer."""
+    now, attest_id, nonce = int(time.time()), secrets.token_hex(16), _generate_nonce()
+    db = get_db()
+    db.execute("DELETE FROM attest_nonces WHERE created_at < ?", (now - 300,))
+    db.execute("INSERT INTO attest_nonces (attest_id, nonce, created_at) VALUES (?, ?, ?)", (attest_id, nonce, now))
+    db.commit()
+    return now, attest_id, nonce
+
+def take_attest_nonce(attest_id):
+    """Return the nonce once, so an answer can't be replayed."""
+    db  = get_db()
+    row = db.execute("SELECT nonce FROM attest_nonces WHERE attest_id = ? AND created_at >= ?",
+                     (attest_id, int(time.time()) - 300)).fetchone()
+    cur = db.execute("DELETE FROM attest_nonces WHERE attest_id = ?", (attest_id,))
+    db.commit()
+    return row["nonce"] if row and cur.rowcount else None
+
+def save_device_check(user_id, integrity):
+    db = get_db()
+    db.execute("""
+        INSERT INTO device_checks (user_id, integrity, checked_at) VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET integrity = excluded.integrity, checked_at = excluded.checked_at
+    """, (user_id, integrity, int(time.time())))
+    db.commit()
+
+def root_blocked(user_id):
+    """True if this player's headset failed its last check and we block those."""
+    return ROOT_CHECK == "block" and get_db().execute(
+        "SELECT 1 FROM device_checks WHERE user_id = ? AND integrity IN (?, ?) AND allowed = 0",
+        (user_id, *ROOTED_STATES)).fetchone() is not None
+
+ROOT_MESSAGE = f"This headset didn't pass Meta's security check, so it can't be used on {SERVER_NAME}."
 
 def _generate_nonce():
     return base64.urlsafe_b64encode(secrets.token_bytes(16)).decode().rstrip("=")
@@ -1141,12 +1193,7 @@ def _verify_meta_token(attestation_token):
 
 @app.route("/api/v1/preauth", methods=["POST"])
 def preauth():
-    now       = int(time.time())
-    attest_id = secrets.token_hex(16)
-    nonce     = _generate_nonce()
-    with _attest_nonces_lock:
-        _cleanup_nonces()
-        _attest_nonces[attest_id] = {"nonce": nonce, "created_at": now}
+    now, attest_id, nonce = new_attest_challenge()
     return jsonify({
         "time":             now,
         "updateType":       "None",
@@ -1157,12 +1204,7 @@ def preauth():
 
 @app.route("/v2/rpc/attest.start", methods=["POST"])
 def attest_start():
-    now       = int(time.time())
-    attest_id = secrets.token_hex(16)
-    nonce     = _generate_nonce()
-    with _attest_nonces_lock:
-        _cleanup_nonces()
-        _attest_nonces[attest_id] = {"nonce": nonce, "created_at": now}
+    now, attest_id, nonce = new_attest_challenge()
     return jsonify({"payload": json.dumps({"time": now, "attestID": attest_id, "nonce": nonce})})
 
 def _normalize_b64(s):
@@ -1180,10 +1222,9 @@ def attest_check():
         return jsonify({"payload": json.dumps({"isValid": False, "expiresAt": 0})})
 
     # Retrieve and consume the stored nonce
-    with _attest_nonces_lock:
-        stored = _attest_nonces.pop(attest_id, None)
+    expected_nonce = take_attest_nonce(attest_id)
 
-    if not stored:
+    if not expected_nonce:
         return _fail("unknown attestID")
 
     if not attest_data:
@@ -1197,7 +1238,6 @@ def attest_check():
     # Validate request_details from claims per Meta docs
     request_details = claims.get("request_details", {})
     returned_nonce  = request_details.get("nonce", "")
-    expected_nonce  = stored["nonce"]
 
     # Nonce must match to prevent replay attacks
     if _normalize_b64(returned_nonce) != _normalize_b64(expected_nonce):
@@ -1221,6 +1261,15 @@ def attest_check():
     package_id       = app_state.get("package_id", "unknown")
 
     print(f"[ATTEST] VALID — app: {app_integrity}, device: {device_integrity}, pkg: {package_id}")
+
+    user_id = extract_uid_from_token()
+    if user_id:
+        save_device_check(user_id, device_integrity)
+    if device_integrity in ROOTED_STATES:
+        print(f"[ROOT] Headset is {HEADSET_STATES[device_integrity]}, player: {user_id or 'not logged in'}")
+        allowed = user_id and not root_blocked(user_id)
+        if ROOT_CHECK == "block" and not allowed:
+            return _fail("untrusted headset")
 
     return jsonify({"payload": json.dumps({"isValid": True, "expiresAt": token_exp})})
 
@@ -2806,6 +2855,9 @@ def check_player():
         return None
     if active_ban(user_id):
         return ban_response(user_id), 403
+    # Logging in and re-checking stay open, so a repaired headset can get back in.
+    if root_blocked(user_id) and not request.path.startswith(("/v2/account/authenticate/", "/v2/account/session/", "/v2/rpc/attest.", "/api/v1/preauth")):
+        return jsonify({"error": "untrusted_device", "message": ROOT_MESSAGE}), 403
     touch_activity(user_id)
 
 def grant_login_reward(user_id):
@@ -2917,13 +2969,16 @@ PLAYER_NOT_FOUND = "Player not found, or several players share that name. Use th
 def admin_players():
     rows = get_db().execute("""
         SELECT u.user_id, u.username, u.create_time, w.soft_currency, w.hard_currency, w.research_points,
-               a.last_seen, a.client, (b.user_id IS NOT NULL) AS banned, (m.user_id IS NOT NULL) AS voice_muted
+               a.last_seen, a.client, (b.user_id IS NOT NULL) AS banned, (m.user_id IS NOT NULL) AS voice_muted,
+               COALESCE(d.integrity, '') AS headset, COALESCE(d.allowed, 0) AS headset_allowed
         FROM users u LEFT JOIN wallets w USING (user_id) LEFT JOIN activity a USING (user_id)
+        LEFT JOIN device_checks d ON d.user_id = u.user_id
         LEFT JOIN bans b ON b.user_id = u.user_id AND (b.expires_at = 0 OR b.expires_at > ?)
         LEFT JOIN voice_mutes m ON m.user_id = u.user_id AND (m.expires_at = 0 OR m.expires_at > ?)
         WHERE instr(lower(u.username), lower(?)) > 0 ORDER BY a.last_seen DESC LIMIT 100
     """, (int(time.time()), int(time.time()), request.args.get("q", ""))).fetchall()
-    return jsonify({"players": [dict(r) for r in rows]})
+    return jsonify({"players": [
+        {**dict(r), "headset": HEADSET_STATES.get(r["headset"], r["headset"] or "not checked")} for r in rows]})
 
 @app.route("/admin/reports", methods=["GET"])
 def admin_reports():
@@ -2959,6 +3014,24 @@ def admin_versions():
     calls = db.execute("SELECT * FROM unsupported_calls ORDER BY count DESC LIMIT 200").fetchall()
     replies = {row["rpc"]: json.loads(row["payload"]) for row in db.execute("SELECT * FROM test_replies").fetchall()}
     return jsonify({"playersByVersion": players, "testReplies": replies, "unsupportedCalls": [{**dict(c), "fields": json.loads(c["fields"])} for c in calls]})
+
+def set_headset_allowed(allowed):
+    target = admin_target(safe_json_body(request))
+    if not target:
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
+    get_db().execute("INSERT INTO device_checks (user_id, allowed) VALUES (?, ?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET allowed = excluded.allowed", (target["user_id"], allowed))
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "headsetAllowed": bool(allowed)})
+
+@app.route("/admin/headset/allow", methods=["POST"])
+def admin_headset_allow():
+    """Let a player in even if their headset fails the check."""
+    return set_headset_allowed(1)
+
+@app.route("/admin/headset/reset", methods=["POST"])
+def admin_headset_reset():
+    return set_headset_allowed(0)
 
 @app.route("/admin/reply", methods=["POST"])
 def admin_reply():
@@ -3130,6 +3203,8 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
         ("unban", "Unban", [("player", "Player name or ID")]),
         ("mute", "Voice mute", [("player", "Player name or ID"), ("reason", "Reason"), ("minutes", "Minutes (empty = forever)")]),
         ("unmute", "Voice unmute", [("player", "Player name or ID")]),
+        ("headset/allow", "Allow rooted headset", [("player", "Player name or ID")]),
+        ("headset/reset", "Stop allowing rooted headset", [("player", "Player name or ID")]),
         ("reports/close", "Close reports about a player", [("player", "Player name or ID")]),
         ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
         ("announce", "Announce", [("message", "Message to everyone")]),
