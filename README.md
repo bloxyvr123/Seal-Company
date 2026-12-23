@@ -221,7 +221,7 @@ Good to know:
 ## Known limits
 
 - Logins trust the username the game sends, like the original backend. Someone with a modified client can log in as another player if they know the name, including anyone given the dev menu by username. Admin is not affected because it uses its own password.
-- Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account. Set `YAACC_STEAM_LINK_BY_IP` to `0` to turn this off.
+- Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account. Set `YAACC_STEAM_LINK_BY_IP` to `0` to keep Steam and Quest accounts fully separate, even when the names match. Steam accounts made before you switch start fresh.
 - The Photon auth endpoint accepts everyone, so bans block this backend but not Photon rooms directly.
 
 ## Running the tests

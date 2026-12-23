@@ -255,3 +255,28 @@ def test_steam_account_linking(client, monkeypatch, linked):
     steam = login()
     assert (steam == quest.id) == linked
     assert login() == steam
+
+
+def test_separate_steam_accounts(client, monkeypatch):
+    monkeypatch.setattr(backend, "STEAM_LINK_BY_IP", False)
+
+    def steam(device, name=""):
+        res = client.post(f"/v2/account/authenticate/steam?username={name}", json={"vars": {"deviceID": device}}).json
+        return backend.verify_jwt(res["token"]), res["created"]
+
+    quest = Player(client, "Ann")
+    ann, created = steam("pc", "Ann")
+    assert created and ann != quest.id
+    assert steam("pc", "Ann") == (ann, False)
+    assert Player(client, "Ann").id == quest.id
+
+    # Two players are called Ann, so admin actions need the ID.
+    ban = lambda who: client.post("/admin/ban", json={"player": who}, headers=ADMIN).status_code
+    assert ban("Ann") == 404
+    assert ban(ann) == 200
+    assert quest.call("GET", "/v2/account").status_code == 200
+
+    nameless, _ = steam("pc2")
+    names = lambda: quest.call("GET", f"/v2/user?ids={nameless}").json["users"][0]["username"]
+    before = names()
+    assert steam("pc2") == (nameless, False) and names() == before

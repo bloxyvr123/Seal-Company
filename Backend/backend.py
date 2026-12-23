@@ -73,6 +73,10 @@ DEV_IP                  = env("DEV_IP")
 # own accounts, which is safer when several people play from one network.
 STEAM_LINK_BY_IP        = env("STEAM_LINK_BY_IP", "1") != "0"
 
+# Separate Steam accounts have this in front of their device ID, so a Steam and
+# a Quest player with the same username never get each other's account.
+STEAM_ID_PREFIX         = "steam:"
+
 # ---- Secrets (set these via environment variables, see note above) ----
 # Random string you invent yourself; required in the `X-Dev-Secret` header
 # to call the /AddUserToDevMenu and /RemoveUserFromDevMenu endpoints.
@@ -593,9 +597,11 @@ def get_or_create_user(custom_id, username):
     ip  = get_client_ip()
     now = iso_now()
 
+    # Only match names on the same platform (see STEAM_ID_PREFIX).
     row = db.execute(
-        "SELECT user_id, custom_id FROM users WHERE username = ? ORDER BY update_time DESC LIMIT 1",
-        (username,)
+        "SELECT user_id, custom_id FROM users WHERE username = ? AND (instr(custom_id, ?) = 1) = ?"
+        " ORDER BY update_time DESC LIMIT 1",
+        (username, STEAM_ID_PREFIX, custom_id.startswith(STEAM_ID_PREFIX))
     ).fetchone()
     if row:
         user_id = row["user_id"]
@@ -908,29 +914,31 @@ def authenticate_steam():
     body      = safe_json_body(request)
     vars_     = body.get("vars", {})
     device_id = vars_.get("deviceID", "") or body.get("id", "") or request.args.get("id", "")
-    username  = request.args.get("username", "") or body.get("username", f"Player{secrets.token_hex(3).upper()}")
+    given     = request.args.get("username", "") or body.get("username", "")
+    username  = given or f"Player{secrets.token_hex(3).upper()}"
     custom_id = device_id or hashlib.md5(username.encode()).hexdigest()
-    ip        = get_client_ip()
     db        = get_db()
 
-    # Link to most recently played Quest account on same IP
-    ip_user = STEAM_LINK_BY_IP and db.execute(
-        "SELECT custom_id, username FROM users WHERE ip = ? ORDER BY update_time DESC LIMIT 1",
-        (ip,)
-    ).fetchone()
-    if ip_user:
-        custom_id = ip_user["custom_id"]
-        username  = ip_user["username"]
+    if STEAM_LINK_BY_IP:
+        # Link to the most recently played account on the same IP
+        ip_user = db.execute(
+            "SELECT custom_id, username FROM users WHERE ip = ? ORDER BY update_time DESC LIMIT 1",
+            (get_client_ip(),)
+        ).fetchone()
+        if ip_user:
+            custom_id = ip_user["custom_id"]
+            username  = ip_user["username"]
+    else:
+        custom_id = STEAM_ID_PREFIX + custom_id
+        known     = db.execute("SELECT username FROM users WHERE custom_id = ?", (custom_id,)).fetchone()
+        if known and not given:
+            username = known["username"]  # don't rename them on every login
 
-    existing  = (
-        db.execute("SELECT 1 FROM users WHERE custom_id = ?", (custom_id,)).fetchone() or
-        db.execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
-    )
-    created   = existing is None
+    players = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     _, resp, code = _authenticate(custom_id, username)
     if code == 200:
         data = resp.get_json()
-        data["created"] = created
+        data["created"] = db.execute("SELECT COUNT(*) FROM users").fetchone()[0] > players
         return jsonify(data), 200
     return resp, code
 
@@ -2696,10 +2704,16 @@ def check_admin():
         return jsonify({"error": "unauthorized"}), 401
 
 def admin_target(body):
-    """Find the player an admin request is about, by username or user ID."""
+    """Find the player an admin request is about, by user ID or username.
+    A name shared by several players finds nobody, so we never hit the wrong one."""
     name = str(body.get("player") or "").strip()
-    return get_db().execute("SELECT * FROM users WHERE user_id = ? OR username = ? COLLATE NOCASE ORDER BY update_time DESC LIMIT 1",
-                            (name, name)).fetchone()
+    user = fetch_user(name)
+    if user:
+        return user
+    rows = get_db().execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE LIMIT 2", (name,)).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+PLAYER_NOT_FOUND = "Player not found, or several players share that name. Use the user_id from the player list."
 
 @app.route("/admin/players", methods=["GET"])
 def admin_players():
@@ -2725,7 +2739,7 @@ def admin_ban():
     body   = safe_json_body(request)
     target = admin_target(body)
     if not target:
-        return jsonify({"error": "player not found"}), 404
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
     # A typo must not silently become a permanent ban.
     raw = str(body.get("hours") or "0").strip()
     if not raw.isdigit():
@@ -2740,7 +2754,7 @@ def admin_ban():
 def admin_unban():
     target = admin_target(safe_json_body(request))
     if not target:
-        return jsonify({"error": "player not found"}), 404
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
     cur = get_db().execute("DELETE FROM bans WHERE user_id = ?", (target["user_id"],))
     get_db().commit()
     return jsonify({"ok": True, "player": target["username"], "wasBanned": cur.rowcount > 0})
@@ -2750,7 +2764,7 @@ def admin_gift():
     body   = safe_json_body(request)
     target = admin_target(body)
     if not target:
-        return jsonify({"error": "player not found"}), 404
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
     gift = {k: to_amount(body.get(k) or 0) for k in ("soft", "hard", "research")}
     if not any(gift.values()):
         return jsonify({"error": "give at least one of soft, hard, research"}), 400
@@ -2834,9 +2848,9 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
   e.preventDefault(); call(f.dataset.post, Object.fromEntries(new FormData(f)));
 });
 </script>{% endif %}""", name=SERVER_NAME, enabled=bool(ADMIN_SECRET), forms=[
-        ("ban", "Ban", [("player", "Player"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
-        ("unban", "Unban", [("player", "Player")]),
-        ("gift", "Send gift", [("player", "Player"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
+        ("ban", "Ban", [("player", "Player name or ID"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
+        ("unban", "Unban", [("player", "Player name or ID")]),
+        ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
         ("announce", "Announce", [("message", "Message to everyone")]),
         ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),
                                       ("avatarItems", "Avatar item IDs, comma separated"), ("maxRedemptions", "Max uses (empty = no limit)")]),
