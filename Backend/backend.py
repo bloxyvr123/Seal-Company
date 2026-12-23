@@ -156,6 +156,11 @@ def is_discord_dev(username):
 # from DEV_IP gets posted to DEBUG_WEBHOOK_URL as a Discord embed.
 DEBUG_WEBHOOK_ENABLED   = True
 
+# For testing your own APK: "1" accepts every attestation without asking Meta,
+# turns the root check off, and gives each new device a random name instead of
+# its Meta username. Applies to everyone, so turn it off before going public.
+TEST_MODE               = env("TEST_MODE") == "1"
+
 # What to do about rooted or tampered Quest headsets, as reported by Meta's
 # attestation (needs META_ACCESS_TOKEN):
 #   "log"   - only show the result on the /admin player list (default)
@@ -1004,11 +1009,22 @@ def _authenticate(custom_id, username):
     remember_client(user_id)
     return user_id, session_response(user_id, username), 200
 
+NAME_WORDS   = ("Silly", "Sneaky", "Turbo", "Fuzzy", "Mighty", "Sleepy", "Cosmic", "Wobbly", "Brave", "Grumpy", "Lucky", "Speedy")
+NAME_ANIMALS = ("Seal", "Otter", "Gorilla", "Frog", "Goat", "Mole", "Turtle", "Capybara", "Penguin", "Shark", "Axolotl", "Duck")
+
+def random_username():
+    """An unused name like SneakyOtter4821. It must be unused, because logging
+    in with a name that's taken opens that player's account."""
+    while True:
+        name = f"{secrets.choice(NAME_WORDS)}{secrets.choice(NAME_ANIMALS)}{secrets.randbelow(9000) + 1000}"
+        if not get_db().execute("SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (name,)).fetchone():
+            return name
+
 def login_username(custom_id):
     """The name the client sent, else the name this device already has, else a new one."""
-    given = request.args.get("username", "") or to_text(safe_json_body(request).get("username"))
+    given = "" if TEST_MODE else request.args.get("username", "") or to_text(safe_json_body(request).get("username"))
     known = get_db().execute("SELECT username FROM users WHERE custom_id = ?", (custom_id,)).fetchone() if custom_id else None
-    return given or (known["username"] if known else f"Player{secrets.token_hex(3).upper()}")
+    return given or (known["username"] if known else random_username())
 
 @app.route("/v2/account/authenticate/custom", methods=["POST", "GET"])
 @app.route("/v2/account/authenticate/device", methods=["POST", "GET"])
@@ -1159,7 +1175,7 @@ def save_device_check(user_id, integrity):
 
 def root_blocked(user_id):
     """True if this player's headset failed its last check and we block those."""
-    return ROOT_CHECK == "block" and get_db().execute(
+    return ROOT_CHECK == "block" and not TEST_MODE and get_db().execute(
         "SELECT 1 FROM device_checks WHERE user_id = ? AND integrity IN (?, ?) AND allowed = 0",
         (user_id, *ROOTED_STATES)).fetchone() is not None
 
@@ -1220,6 +1236,10 @@ def attest_check():
     def _fail(reason="unknown"):
         print(f"[ATTEST] Validation failed: {reason}")
         return jsonify({"payload": json.dumps({"isValid": False, "expiresAt": 0})})
+
+    if TEST_MODE:
+        print("[ATTEST] TEST_MODE is on: accepted without asking Meta")
+        return jsonify({"payload": json.dumps({"isValid": True, "expiresAt": now + 86400})})
 
     # Retrieve and consume the stored nonce
     expected_nonce = take_attest_nonce(attest_id)
@@ -3174,6 +3194,7 @@ def admin_promo_disable():
 def admin_page():
     return render_template_string("<!doctype html><title>{{ name }} admin</title>" + PAGE_STYLE + """
 <h1>{{ name }} admin</h1>
+{% if test_mode %}<p><b>Test mode is on.</b> Meta checks are off and new players get random names. Turn off YAACC_TEST_MODE before going public.</p>{% endif %}
 {% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
 <label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
 <p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button></p>
@@ -3198,7 +3219,7 @@ document.querySelectorAll("[data-get]").forEach(b => b.onclick = () => call(b.da
 document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
   e.preventDefault(); call(f.dataset.post, Object.fromEntries(new FormData(f)));
 });
-</script>{% endif %}""", name=SERVER_NAME, enabled=bool(ADMIN_SECRET), forms=[
+</script>{% endif %}""", name=SERVER_NAME, test_mode=TEST_MODE, enabled=bool(ADMIN_SECRET), forms=[
         ("ban", "Ban", [("player", "Player name or ID"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
         ("unban", "Unban", [("player", "Player name or ID")]),
         ("mute", "Voice mute", [("player", "Player name or ID"), ("reason", "Reason"), ("minutes", "Minutes (empty = forever)")]),

@@ -155,6 +155,7 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_UNLIMITED_MODE` | `always` (default), `weekend` or `never` |
 | `YAACC_PHOTON_APP_ID`, `YAACC_PHOTON_VOICE_APP_ID` | Your Photon app IDs |
 | `YAACC_META_ACCESS_TOKEN` | Used for Meta attestation and the [root detector](#root-detector-quest) |
+| `YAACC_TEST_MODE` | `1` skips Meta attestation and the root check, and gives new devices a random name. For testing your own APK only |
 | `YAACC_ROOT_CHECK` | `log` (default) shows headset results on `/admin`. `block` also keeps rooted headsets out |
 | `YAACC_DEV_IP` | The IP that gets the in-game dev menu. Empty means nobody |
 | `YAACC_DEV_USERNAMES` | Comma separated names that get all research unlocked |

@@ -362,7 +362,7 @@ def test_login_without_a_name_keeps_the_old_one(client):
     first = login()
     name = lambda: Player(client, "Zed").call("GET", f"/v2/user?ids={first}").json["users"][0]["username"]
     before = name()
-    assert before.startswith("Player") and login() == first and name() == before
+    assert before and login() == first and name() == before
 
 
 def test_deleted_account_must_log_in_again(client):
@@ -511,3 +511,25 @@ def test_bad_attestation_changes_nothing(client, monkeypatch):
     assert not attest(p, monkeypatch, "Advanced", nonce="wrong")
     assert not attest(p, monkeypatch, "Advanced", exp=1)
     assert headset(client, "Ann") == "not checked"
+
+
+def test_test_mode(client, monkeypatch):
+    real = Player(client, "Ann")
+    monkeypatch.setattr(backend, "ROOT_CHECK", "block")
+    monkeypatch.setattr(backend, "TEST_MODE", True)
+
+    def login(device):
+        res = client.post("/v2/account/authenticate/custom?username=Ann", json={"id": device})
+        headers = {"Authorization": f"Bearer {res.json['token']}"}
+        return headers, client.get("/v2/account", headers=headers).json["user"]
+
+    headers, user = login("test-apk")
+    assert user["id"] != real.id and user["username"] != "Ann"
+    assert login("test-apk")[1]["username"] == user["username"]
+    assert login("another")[1]["username"] != user["username"]
+    check = lambda: json.loads(client.post("/v2/rpc/attest.check", headers=headers, json={}).json["payload"])["isValid"]
+    assert check()
+    assert b"Test mode is on" in client.get("/admin").data
+    monkeypatch.setattr(backend, "TEST_MODE", False)
+    assert not check()
+    assert b"Test mode is on" not in client.get("/admin").data
