@@ -237,3 +237,21 @@ def test_game_data(client):
     assert boot["gameDataURL"] == "https://localhost/game-data-prod.zip"
     assert client.get("/game-data-prod.zip").status_code == 200
     assert len(json.loads(client.get("/v2/storage/econ_gameplay_items").json["payload"])) > 400
+
+
+def test_padded_urls_work(client):
+    # Patched games pad the server URL with slashes to keep its length.
+    res = client.post("http://localhost//////////v2/account/authenticate/steam?username=Ann", json={"id": "s"})
+    assert res.status_code == 200 and res.json["created"]
+    assert client.get("http://localhost/////admin/players").status_code == 401
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_steam_account_linking(client, monkeypatch, linked):
+    monkeypatch.setattr(backend, "STEAM_LINK_BY_IP", linked)
+    quest = Player(client, "Ann")
+    login = lambda: backend.verify_jwt(client.post("/v2/account/authenticate/steam?username=Bob",
+                                                  json={"vars": {"deviceID": "pc"}}).json["token"])
+    steam = login()
+    assert (steam == quest.id) == linked
+    assert login() == steam

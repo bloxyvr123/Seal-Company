@@ -29,6 +29,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - [7. Host the backend on PythonAnywhere](#7-host-the-backend-on-pythonanywhere)
 - [8. Configure your server settings](#8-configure-your-server-settings)
 - [9. Set up your Photon custom auth server](#9-set-up-your-photon-custom-auth-server)
+- [10. Steam (PC) setup](#10-steam-pc-setup)
 - [Known limits](#known-limits)
 - [Running the tests](#running-the-tests)
 - [Troubleshooting](#troubleshooting)
@@ -60,6 +61,8 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 8. Set up the Photon custom auth server
 
 Each step is explained in detail below.
+
+**On Steam?** Skip steps 1 to 6. Do steps 7 to 9 to get your server running, then go to [step 10](#10-steam-pc-setup).
 
 ---
 
@@ -153,6 +156,7 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_DEV_IP` | The IP that gets the in-game dev menu. Empty means nobody |
 | `YAACC_DEV_USERNAMES` | Comma separated names that get all research unlocked |
 | `YAACC_BANNED_USERNAMES`, `YAACC_BANNED_IPS` | Comma separated permanent blocks |
+| `YAACC_STEAM_LINK_BY_IP` | `1` (default) lets one person share progress between Quest and Steam. `0` gives Steam players their own accounts |
 | `YAACC_DISCORD_DEV_SECRET` | Turns on `/AddUserToDevMenu` and `/RemoveUserFromDevMenu` |
 | `YAACC_DEBUG_WEBHOOK_URL` | Discord webhook that gets a feed of requests from `YAACC_DEV_IP` |
 | `YAACC_GAME_DATA_URL` | Only needed if you host `game-data-prod.zip` somewhere else |
@@ -183,10 +187,41 @@ That's it. This endpoint (`/v2/auth/photon` in `backend.py`) always returns a su
 
 ---
 
+## 10. Steam (PC) setup
+
+You need your own copy of Animal Company on Steam, [Python](https://www.python.org/downloads/) on your PC, and your server already running (steps 7 to 9).
+
+1. **Check the version.** This backend supports 1.60 - 1.75. Newer versions may not work.
+2. **Find the game folder.** In Steam, right-click the game, then **Manage > Browse local files**. Copy the folder path.
+3. **Close the game**, then run the patcher from this repo with your folder and your server URL:
+
+   ```bash
+   python Tools/patch_url.py "C:\Program Files (x86)\Steam\steamapps\common\YOUR GAME FOLDER" https://your-name.pythonanywhere.com
+   ```
+
+   It finds the official server URL in the game's files, backs up each file it changes, and swaps in yours. Your URL can be up to 49 characters.
+4. **Start the game from Steam.** Your name should show up on your server's status page (`https://your-name.pythonanywhere.com/`).
+
+**To go back to the official game**, run this, or use **Properties > Installed Files > Verify integrity of game files** in Steam:
+
+```bash
+python Tools/patch_url.py "C:\Program Files (x86)\Steam\steamapps\common\YOUR GAME FOLDER" --restore
+```
+
+Good to know:
+
+- Steam updates undo the patch. Run it again afterwards, if the new version is still supported.
+- Go back to the official game before playing on official servers.
+- "The server URL wasn't found" means the folder is wrong, or that version stores the URL in a way the script can't patch.
+- The patcher only changes the server address. It doesn't get around Steam ownership or anti-cheat, so if the game refuses to run with changed files, it won't help.
+- It also works on an unpacked Quest APK, in place of [step 3](#3-patch-the-server-url).
+
+---
+
 ## Known limits
 
 - Logins trust the username the game sends, like the original backend. Someone with a modified client can log in as another player if they know the name, including anyone given the dev menu by username. Admin is not affected because it uses its own password.
-- Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account.
+- Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account. Set `YAACC_STEAM_LINK_BY_IP` to `0` to turn this off.
 - The Photon auth endpoint accepts everyone, so bans block this backend but not Photon rooms directly.
 
 ## Running the tests

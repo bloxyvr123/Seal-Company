@@ -68,6 +68,11 @@ BANNED_IPS              = env_set("BANNED_IPS")
 # the debug webhook below. Empty means nobody.
 DEV_IP                  = env("DEV_IP")
 
+# Steam players share the account last used on the same IP, so one person keeps
+# their progress across Quest and Steam. Set to "0" to give Steam players their
+# own accounts, which is safer when several people play from one network.
+STEAM_LINK_BY_IP        = env("STEAM_LINK_BY_IP", "1") != "0"
+
 # ---- Secrets (set these via environment variables, see note above) ----
 # Random string you invent yourself; required in the `X-Dev-Secret` header
 # to call the /AddUserToDevMenu and /RemoveUserFromDevMenu endpoints.
@@ -909,7 +914,7 @@ def authenticate_steam():
     db        = get_db()
 
     # Link to most recently played Quest account on same IP
-    ip_user = db.execute(
+    ip_user = STEAM_LINK_BY_IP and db.execute(
         "SELECT custom_id, username FROM users WHERE ip = ? ORDER BY update_time DESC LIMIT 1",
         (ip,)
     ).fetchone()
