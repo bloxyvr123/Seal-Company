@@ -426,6 +426,12 @@ def init_db():
             expires_at INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS voice_mutes (
+            user_id    TEXT PRIMARY KEY,
+            reason     TEXT NOT NULL DEFAULT '',
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS activity (
             user_id   TEXT PRIMARY KEY,
             last_seen INTEGER NOT NULL
@@ -974,15 +980,46 @@ def link_device():
 def unlink_device():
     return jsonify({})
 
+def photon_player():
+    """Find who is connecting to Photon, from a login token in any parameter.
+    IDs sent without a token are ignored, since anyone could send someone else's."""
+    params = {**request.args, **request.form, **safe_json_body(request)}
+    values = [*params.values(), request.headers.get("Authorization", ""), request.get_data(as_text=True)]
+    for value in values:
+        user_id = verify_jwt(str(value).replace("Bearer ", "", 1).strip())
+        if user_id:
+            return user_id
+    # Names only, never values, to help work out what the game sends.
+    print(f"[PHOTON] No login token found. Parameters sent: {sorted(k[:32] for k in params)}")
+    return None
+
 @app.route("/v2/auth/photon", methods=["GET", "POST"])
 def photon_auth():
+    user_id = photon_player()
+    if user_id and active_ban(user_id):
+        return jsonify({"ResultCode": 2, "Message": f"You have been banned from {SERVER_NAME}."})
     return jsonify({
         "ResultCode":    1,
         "Message":       "Authentication successful",
-        "UserId":        secrets.token_hex(16),
+        # The player's real ID, so voice mutes can be matched to them.
+        "UserId":        user_id or secrets.token_hex(16),
         "SessionID":     secrets.token_hex(12),
         "Authenticated": True,
     })
+
+@app.route("/v2/voice/mutes", methods=["POST"])
+def voice_mutes():
+    """Photon's MutePollUrl: it posts {"users": [...]} with everyone currently
+    connected, and gets back a list of the ones to silence."""
+    users = safe_json_body(request).get("users")
+    if not isinstance(users, list):
+        return jsonify([])
+    now  = int(time.time())
+    rows = get_db().execute("""
+        SELECT user_id FROM voice_mutes WHERE expires_at = 0 OR expires_at > ?
+        UNION SELECT user_id FROM bans WHERE expires_at = 0 OR expires_at > ?""", (now, now)).fetchall()
+    silenced = {row["user_id"] for row in rows}
+    return jsonify([u for u in users if isinstance(u, str) and u in silenced])
 
 
 # +-------------------------------------------------------------------------+
@@ -2719,11 +2756,12 @@ PLAYER_NOT_FOUND = "Player not found, or several players share that name. Use th
 def admin_players():
     rows = get_db().execute("""
         SELECT u.user_id, u.username, u.create_time, w.soft_currency, w.hard_currency, w.research_points,
-               a.last_seen, (b.user_id IS NOT NULL) AS banned
+               a.last_seen, (b.user_id IS NOT NULL) AS banned, (m.user_id IS NOT NULL) AS voice_muted
         FROM users u LEFT JOIN wallets w USING (user_id) LEFT JOIN activity a USING (user_id)
         LEFT JOIN bans b ON b.user_id = u.user_id AND (b.expires_at = 0 OR b.expires_at > ?)
+        LEFT JOIN voice_mutes m ON m.user_id = u.user_id AND (m.expires_at = 0 OR m.expires_at > ?)
         WHERE instr(lower(u.username), lower(?)) > 0 ORDER BY a.last_seen DESC LIMIT 100
-    """, (int(time.time()), request.args.get("q", ""))).fetchall()
+    """, (int(time.time()), int(time.time()), request.args.get("q", ""))).fetchall()
     return jsonify({"players": [dict(r) for r in rows]})
 
 @app.route("/admin/reports", methods=["GET"])
@@ -2734,30 +2772,52 @@ def admin_reports():
         ORDER BY r.id DESC LIMIT 100""").fetchall()
     return jsonify({"reports": [dict(r) for r in rows]})
 
-@app.route("/admin/ban", methods=["POST"])
-def admin_ban():
+def add_sanction(table, unit, unit_seconds):
+    """Ban or mute the player in the request. Returns (player, response)."""
     body   = safe_json_body(request)
     target = admin_target(body)
     if not target:
-        return jsonify({"error": PLAYER_NOT_FOUND}), 404
-    # A typo must not silently become a permanent ban.
-    raw = str(body.get("hours") or "0").strip()
-    if not raw.isdigit():
-        return jsonify({"error": "hours must be a whole number (0 = forever)"}), 400
-    hours, now = to_amount(raw), int(time.time())
-    get_db().execute("INSERT OR REPLACE INTO bans (user_id, reason, expires_at, created_at) VALUES (?, ?, ?, ?)",
-                     (target["user_id"], str(body.get("reason") or ""), now + hours * 3600 if hours else 0, now))
+        return None, (jsonify({"error": PLAYER_NOT_FOUND}), 404)
+    # A typo must not silently become a permanent sanction.
+    raw = str(body.get(unit) or "0").strip()
+    if not raw.isdecimal():
+        return None, (jsonify({"error": f"{unit} must be a whole number (0 = forever)"}), 400)
+    length, now = to_amount(raw), int(time.time())
+    get_db().execute(f"INSERT OR REPLACE INTO {table} (user_id, reason, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                     (target["user_id"], str(body.get("reason") or ""), now + length * unit_seconds if length else 0, now))
     get_db().commit()
-    return jsonify({"ok": True, "player": target["username"], "hours": hours or "forever"})
+    return target, jsonify({"ok": True, "player": target["username"], unit: length or "forever"})
 
-@app.route("/admin/unban", methods=["POST"])
-def admin_unban():
+def lift_sanction(table, was):
     target = admin_target(safe_json_body(request))
     if not target:
         return jsonify({"error": PLAYER_NOT_FOUND}), 404
-    cur = get_db().execute("DELETE FROM bans WHERE user_id = ?", (target["user_id"],))
+    cur = get_db().execute(f"DELETE FROM {table} WHERE user_id = ?", (target["user_id"],))
     get_db().commit()
-    return jsonify({"ok": True, "player": target["username"], "wasBanned": cur.rowcount > 0})
+    return jsonify({"ok": True, "player": target["username"], was: cur.rowcount > 0})
+
+@app.route("/admin/ban", methods=["POST"])
+def admin_ban():
+    return add_sanction("bans", "hours", 3600)[1]
+
+@app.route("/admin/unban", methods=["POST"])
+def admin_unban():
+    return lift_sanction("bans", "wasBanned")
+
+@app.route("/admin/mute", methods=["POST"])
+def admin_mute():
+    target, response = add_sanction("voice_mutes", "minutes", 60)
+    if target:
+        mute   = get_db().execute("SELECT * FROM voice_mutes WHERE user_id = ?", (target["user_id"],)).fetchone()
+        reason = f" Reason: {mute['reason']}" if mute["reason"] else ""
+        notify(target["user_id"], f"You have been voice muted.{reason}",
+               {"reason": mute["reason"], "expiresAt": mute["expires_at"]}, NOTIFY_ANNOUNCEMENT)
+        get_db().commit()
+    return response
+
+@app.route("/admin/unmute", methods=["POST"])
+def admin_unmute():
+    return lift_sanction("voice_mutes", "wasMuted")
 
 @app.route("/admin/gift", methods=["POST"])
 def admin_gift():
@@ -2850,6 +2910,8 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
 </script>{% endif %}""", name=SERVER_NAME, enabled=bool(ADMIN_SECRET), forms=[
         ("ban", "Ban", [("player", "Player name or ID"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
         ("unban", "Unban", [("player", "Player name or ID")]),
+        ("mute", "Voice mute", [("player", "Player name or ID"), ("reason", "Reason"), ("minutes", "Minutes (empty = forever)")]),
+        ("unmute", "Voice unmute", [("player", "Player name or ID")]),
         ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
         ("announce", "Announce", [("message", "Message to everyone")]),
         ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),

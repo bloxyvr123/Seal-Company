@@ -9,7 +9,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - **Friends:** requests, accepting, removing, blocking and online status
 - **Notifications:** friend requests, gifts and announcements
 - **Daily login rewards** that grow with your streak
-- **Admin page** at `/admin`: ban and unban, send gifts, make promo codes, announce, read reports
+- **Admin page** at `/admin`: ban and unban, voice mute, send gifts, make promo codes, announce, read reports
 - **Status page** at `/` with leaderboards, plus `/api/status` and `/api/leaderboard/<board>` (`streak`, `quests`, `hard`, `soft`, `research`, `fish`)
 - **Economy switch:** unlimited money always, on weekends, or never
 - **Security fixes:** signed login tokens, dev endpoints closed by default, private room permissions, no negative prices
@@ -173,7 +173,7 @@ Never share or commit `.jwt_secret` or the `.db` files.
 
 ## 9. Set up your Photon custom auth server
 
-Photon can call out to your backend to validate every player before letting them into a room. This backend already ships with an auth endpoint that auto-accepts any valid request, so you just need to point Photon at it.
+Photon can call out to your backend to validate every player before letting them into a room. This backend already ships with an auth endpoint, so you just need to point Photon at it.
 
 1. Log into the [Photon Dashboard](https://dashboard.photonengine.com/) and open your app (the same App ID you set in `PHOTON_APP_ID`).
 2. Go to your app's **Custom Authentication** settings.
@@ -183,7 +183,20 @@ Photon can call out to your backend to validate every player before letting them
    ```
 4. Save the settings.
 
-That's it. This endpoint (`/v2/auth/photon` in `backend.py`) always returns a successful, authenticated response, so any client that reaches it gets waved into your Photon rooms. If you want tighter control (banning specific users, checking tokens, etc.) you can edit that endpoint in `backend.py` to add your own checks before it returns success.
+If the game sends its login token, this endpoint gives Photon the player's real ID and turns away banned players. If it doesn't, the player is let in with a random ID, and the server log shows `[PHOTON] No login token found` with the names of the parameters the game did send.
+
+### Voice mutes
+
+You can mute and unmute players on the `/admin` page. **A mute only silences someone once Photon is set up to ask your server who is muted:**
+
+1. Your Photon Voice app needs voice moderation. According to [Photon's docs](https://doc.photonengine.com/voice/current/reference/voice-moderation) that means the Premium Cloud plan plus an account with a provider such as GGWP.
+2. Turn on Custom Authentication for the **Voice** app too, with the same Auth URL as above.
+3. In the voice moderation plugin's settings, set `MutePollUrl` to:
+   ```
+   https://your-name.pythonanywhere.com/v2/voice/mutes
+   ```
+
+Photon then checks every few seconds (`MutePollInterval`). Banned players are silenced too. Mutes can't match players who were let in with a random ID, so check the log for the message above.
 
 ---
 
@@ -222,7 +235,7 @@ Good to know:
 
 - Logins trust the username the game sends, like the original backend. Someone with a modified client can log in as another player if they know the name, including anyone given the dev menu by username. Admin is not affected because it uses its own password.
 - Steam logins are linked to the last account seen on the same IP, so two people in one house can end up sharing an account. Set `YAACC_STEAM_LINK_BY_IP` to `0` to keep Steam and Quest accounts fully separate, even when the names match. Steam accounts made before you switch start fresh.
-- The Photon auth endpoint accepts everyone, so bans block this backend but not Photon rooms directly.
+- Bans and voice mutes only reach Photon if the game sends its login token to the Photon auth endpoint, which has not been confirmed. A ban also doesn't remove someone already in a room.
 
 ## Running the tests
 

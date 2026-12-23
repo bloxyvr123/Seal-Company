@@ -280,3 +280,46 @@ def test_separate_steam_accounts(client, monkeypatch):
     names = lambda: quest.call("GET", f"/v2/user?ids={nameless}").json["users"][0]["username"]
     before = names()
     assert steam("pc2") == (nameless, False) and names() == before
+
+
+def test_photon_auth_identifies_player(client, capsys):
+    p = Player(client, "Ann")
+    token = p.session["token"]
+    auth = lambda **kw: client.post("/v2/auth/photon", **kw).json
+    for kw in ({"query_string": {"token": token}}, {"json": {"t": token}}, {"data": {"t": token}},
+               {"data": token}, {"headers": p.headers}):
+        assert auth(**kw)["UserId"] == p.id
+    # A bare ID proves nothing, so it must not be trusted.
+    anon = auth(query_string={"userId": p.id})
+    assert anon["ResultCode"] == 1 and anon["UserId"] != p.id
+    log = capsys.readouterr().out
+    assert "userId" in log and p.id not in log
+    client.post("/admin/ban", json={"player": "Ann"}, headers=ADMIN)
+    assert auth(query_string={"token": token})["ResultCode"] == 2
+
+
+def test_voice_mutes(client):
+    a, b, c = (Player(client, n) for n in ("Ann", "Bob", "Cat"))
+    poll = lambda: client.post("/v2/voice/mutes", json={"users": [a.id, b.id, c.id, "stranger", 5]}).json
+    mute = lambda **kw: client.post("/admin/mute", json=kw, headers=ADMIN)
+    assert client.post("/admin/mute", json={"player": "Ann"}).status_code == 401
+    assert poll() == []
+    for bad in ("five", "²", "-1"):
+        assert mute(player="Ann", minutes=bad).status_code == 400
+    assert mute(player="Ann", minutes="5", reason="yelling").json["minutes"] == 5
+    client.post("/admin/ban", json={"player": "Cat"}, headers=ADMIN)
+    assert poll() == [a.id, c.id]
+    assert a.call("GET", "/v2/account").status_code == 200
+    assert "yelling" in a.call("GET", "/v2/notification").json["notifications"][-1]["subject"]
+    muted = {p["username"]: p["voice_muted"] for p in client.get("/admin/players", headers=ADMIN).json["players"]}
+    assert muted == {"Ann": 1, "Bob": 0, "Cat": 0}
+    with backend.app.app_context():
+        backend.get_db().execute("UPDATE voice_mutes SET expires_at = 1")
+        backend.get_db().commit()
+    assert poll() == [c.id]
+    mute(player="Ann")
+    assert poll() == [a.id, c.id]
+    assert client.post("/admin/unmute", json={"player": "Ann"}, headers=ADMIN).json["wasMuted"]
+    assert poll() == [c.id]
+    for junk in ({}, {"users": "x"}, []):
+        assert client.post("/v2/voice/mutes", json=junk).json == []
