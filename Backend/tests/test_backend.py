@@ -2,6 +2,8 @@
 import base64
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -736,3 +738,27 @@ def test_editing_own_inventory_is_flagged(client, monkeypatch):
     monkeypatch.setattr(backend, "ANTICHEAT", "block")
     write([OUTFIT])
     assert OUTFIT not in cosmetics(p) and cheat_flags(client) == {"edited own inventory": 1}
+
+
+@pytest.mark.parametrize("env, header, volume", [
+    ({}, "X-Forwarded-For", True),
+    ({"RAILWAY_ENVIRONMENT_ID": "x"}, "X-Real-IP", False),
+    ({"RAILWAY_ENVIRONMENT_ID": "x", "RAILWAY_VOLUME_MOUNT_PATH": "VOLUME"}, "X-Real-IP", True),
+    ({"RENDER": "true", "YAACC_DATA_DIR": "VOLUME"}, "CF-Connecting-IP", True),
+    ({"FLY_APP_NAME": "x", "YAACC_DATA_DIR": "VOLUME"}, "Fly-Client-IP", True),
+])
+def test_hosts(tmp_path, env, header, volume):
+    # A copy, so that running without a volume doesn't write into the repo.
+    source = os.path.dirname(os.path.abspath(backend.__file__))
+    shutil.copytree(source, tmp_path / "app", ignore=shutil.ignore_patterns("*.db*", ".jwt_secret*", "tests", "__pycache__"))
+    env = {k: str(tmp_path / "volume") if v == "VOLUME" else v for k, v in env.items()}
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("YAACC_", "XERA_", "RAILWAY_", "RENDER", "FLY_"))}
+    code = """
+import backend as b
+with b.app.test_request_context(headers={b.CLIENT_IP_HEADER: '1.2.3.4, 10.0.0.1', 'X-Other': 'x'}):
+    ip = b.get_client_ip()
+print('RESULT', b.CLIENT_IP_HEADER, ip, not b.DATA_WARNING)"""
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path / "app", env={**clean, **env}, capture_output=True, text=True)
+    assert f"RESULT {header} 1.2.3.4 {volume}" in out.stdout, out.stderr
+    if str(tmp_path / "volume") in env.values():
+        assert (tmp_path / "volume" / "Data.db").exists() and not (tmp_path / "app" / "Data.db").exists()

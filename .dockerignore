@@ -1,0 +1,8 @@
+*
+!Backend
+Backend/tests
+**/__pycache__
+**/.pytest_cache
+**/*.db*
+**/.jwt_secret*
+**/.env

@@ -1,0 +1,21 @@
+# Fly.io. Run "fly launch --copy-config" and pick your own app name.
+app = "your-name"
+primary_region = "iad"
+
+[env]
+  YAACC_DATA_DIR = "/data"
+
+[mounts]
+  source = "yaacc_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

@@ -27,6 +27,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - [5. Change the package name](#5-change-the-package-name)
 - [6. Repack and sign the APK](#6-repack-and-sign-the-apk)
 - [7. Host the backend on PythonAnywhere](#7-host-the-backend-on-pythonanywhere)
+- [Other hosts: Railway, Render, Fly.io or your own server](#other-hosts-railway-render-flyio-or-your-own-server)
 - [8. Configure your server settings](#8-configure-your-server-settings)
 - [9. Set up your Photon custom auth server](#9-set-up-your-photon-custom-auth-server)
 - [10. Steam (PC) setup](#10-steam-pc-setup)
@@ -44,7 +45,7 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 
 | Tool | Purpose |
 |---|---|
-| [PythonAnywhere account](https://www.pythonanywhere.com/) | Hosts the backend |
+| [PythonAnywhere account](https://www.pythonanywhere.com/), or [another host](#other-hosts-railway-render-flyio-or-your-own-server) | Hosts the backend |
 | [HxD](https://mh-nexus.de/en/hxd/) (or another hex editor) | Patches the APK's binary strings |
 | A 16 digit Meta App ID | Meta stopped issuing new ones, so you'll need an older app that already has one |
 | APKToolGUI (or similar) | Decompiles / re-signs the APK |
@@ -139,11 +140,53 @@ Repack the modified files back into an APK and sign it with APKToolGUI (or `apks
 
 > Note: on the free tier, PythonAnywhere apps go to sleep after a period of inactivity. Consider a paid tier (or your own VPS) if you want a server that's always on for other players.
 
+## Other hosts: Railway, Render, Fly.io or your own server
+
+The included `Dockerfile` works on any host that supports Docker. Two rules apply everywhere:
+
+- **Attach a volume (also called a disk).** Without one, these hosts delete every account each time the server restarts or updates. `/admin` shows a warning if there isn't one.
+- **Your URL can be at most 49 characters,** including `https://`, because it has to fit in the game. Pick a short name.
+
+Run only one copy of the server. The database is a file, so several copies can't share it.
+
+### Railway
+
+1. Click **New Project**, then **Deploy from GitHub repo**, and pick your copy of this repo. In the service's **Settings**, check that it uses the right branch.
+2. Right-click the service, choose **Attach volume**, and set the mount path to `/data`. The server finds it by itself.
+3. Under **Variables**, add `YAACC_ADMIN_SECRET` and any other [settings](#8-configure-your-server-settings).
+4. Under **Settings > Networking**, click **Generate Domain**. If it asks for a port, use the one in the deploy log, after `Listening at`.
+
+### Render
+
+1. Click **New > Blueprint** and pick your copy of this repo. `render.yaml` sets up the rest, including a disk, which needs a paid plan.
+2. Find your generated `YAACC_ADMIN_SECRET` under **Environment**.
+
+### Fly.io
+
+1. Install [flyctl](https://fly.io/docs/flyctl/install/), then run `fly launch --copy-config` in this folder and choose a name.
+2. Run `fly secrets set YAACC_ADMIN_SECRET="a long random password"`.
+3. If it made two machines, run `fly scale count 1`.
+
+### Your own server or VPS
+
+You need Docker, a domain that points at the server, and ports 80 and 443 open.
+
+1. Create a file called `.env` in this folder:
+   ```
+   DOMAIN=play.example.com
+   YAACC_ADMIN_SECRET=a long random password
+   ```
+2. Run `docker compose up -d --build`. HTTPS is set up for you.
+
+### Moving from PythonAnywhere
+
+Copy `Data.db`, `discord_devs.db` and `.jwt_secret` into the new volume while both servers are stopped, then patch the new URL into the game and update your Photon URLs.
+
 ---
 
 ## 8. Configure your server settings
 
-Edit the **SERVER CONFIG** section near the top of `Backend/backend.py`, or set these environment variables. On PythonAnywhere, add them to the WSGI file (linked on the **Web** tab) above the line that imports the app:
+Edit the **SERVER CONFIG** section near the top of `Backend/backend.py`, or set these environment variables. On other hosts, add them on the **Variables** or **Environment** page. On PythonAnywhere, add them to the WSGI file (linked on the **Web** tab) above the line that imports the app:
 
 ```python
 import os
@@ -170,7 +213,8 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_DEBUG_WEBHOOK_URL` | Discord webhook that gets a feed of requests from `YAACC_DEV_IP` |
 | `YAACC_GAME_DATA_URL` | Only needed if you host `game-data-prod.zip` somewhere else |
 | `YAACC_CAPTURE_PLAYER` | Your own username, only while working out a new game version. See [Supporting other game versions](#supporting-other-game-versions) |
-| `YAACC_DATA_DIR` | Where the databases are kept. Defaults to the `Backend` folder |
+| `YAACC_DATA_DIR` | Where the databases are kept. Defaults to the `Backend` folder, or your volume on Railway |
+| `YAACC_CLIENT_IP_HEADER` | Header your host puts the player's IP in. Set automatically for the hosts in this guide |
 | `YAACC_JWT_SECRET` | Signs logins. Generated and saved to `.jwt_secret` if not set |
 
 The old `XERA_*` names still work. Login rewards (`LOGIN_REWARDS`) and scavenger hunt sizes (`SCAVENGER_HUNT_SIZES`) are lists in the same section.

@@ -8,7 +8,7 @@ This is months of Animal Company RE work, released free for everyone.
 If you use this, please star the repo! it costs nothing and helps a ton:
 https://github.com/Xera-Games-LLC/Xera-Company-Backend
 
-I highly reccomend using PythonAnywhere for this.
+PythonAnywhere, Railway, Render, Fly.io and your own server all work. See README.md.
 I will not support people in setting up the server or redirecting animal company to their backend, thats on you.
 """
 
@@ -97,7 +97,29 @@ DEBUG_WEBHOOK_URL       = env("DEBUG_WEBHOOK_URL")
 ADMIN_SECRET            = env("ADMIN_SECRET")
 
 # Where databases and the generated token key are kept.
-DATA_DIR                = env("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
+# On Railway, this defaults to the volume you attached.
+DATA_DIR                = (env("DATA_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")
+                           or os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# Hosts that wipe everything outside a volume, and the header each one puts the
+# player's real IP in. Recognised by an environment variable they always set.
+_HOSTS = {
+    "RAILWAY_ENVIRONMENT_ID": ("Railway", "X-Real-IP"),
+    "RENDER":                 ("Render",  "CF-Connecting-IP"),
+    "FLY_APP_NAME":           ("Fly.io",  "Fly-Client-IP"),
+}
+HOST_NAME, _ip_header   = next((host for key, host in _HOSTS.items() if os.environ.get(key)), ("", "X-Forwarded-For"))
+
+# Which request header holds the player's IP. Only change this if your host
+# needs it, since a wrong one can mix up players on Steam linking and IP bans.
+CLIENT_IP_HEADER        = env("CLIENT_IP_HEADER", _ip_header)
+
+DATA_WARNING = ""
+if HOST_NAME and DATA_DIR == os.path.dirname(os.path.abspath(__file__)):
+    DATA_WARNING = (f"No volume found. {HOST_NAME} deletes all accounts every time the server restarts or updates. "
+                    "Attach a volume, and set YAACC_DATA_DIR to its path if needed.")
+    print(f"[WARNING] {DATA_WARNING}")
 
 DISCORD_DEV_DB_PATH     = os.path.join(DATA_DIR, "discord_devs.db")
 
@@ -759,7 +781,9 @@ def too_many_requests(user_id):
     return ANTICHEAT == "block" and players[user_id] > MAX_REQUESTS_PER_MINUTE
 
 def get_client_ip():
-    return request.headers.get("X-Forwarded-For", request.remote_addr)
+    # With several proxies this is a list, and the player comes first.
+    given = request.headers.get(CLIENT_IP_HEADER) or request.headers.get("X-Forwarded-For") or request.remote_addr or ""
+    return given.split(",")[0].strip()
 
 def is_dev_ip():
     return bool(DEV_IP) and get_client_ip() == DEV_IP
@@ -3474,6 +3498,7 @@ def admin_promo_disable():
 def admin_page():
     return render_template_string("<!doctype html><title>{{ name }} admin</title>" + PAGE_STYLE + """
 <h1>{{ name }} admin</h1>
+{% if data_warning %}<p role="alert"><b>Player data is not being saved.</b> {{ data_warning }}</p>{% endif %}
 {% if test_mode %}<p><b>Test mode is on.</b> Meta checks are off and new players get random names. Turn off YAACC_TEST_MODE before going public.</p>{% endif %}
 {% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
 <label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
@@ -3499,7 +3524,7 @@ document.querySelectorAll("[data-get]").forEach(b => b.onclick = () => call(b.da
 document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
   e.preventDefault(); call(f.dataset.post, Object.fromEntries(new FormData(f)));
 });
-</script>{% endif %}""", name=SERVER_NAME, test_mode=TEST_MODE, enabled=bool(ADMIN_SECRET), forms=[
+</script>{% endif %}""", name=SERVER_NAME, data_warning=DATA_WARNING, test_mode=TEST_MODE, enabled=bool(ADMIN_SECRET), forms=[
         ("ban", "Ban", [("player", "Player name or ID"), ("reason", "Reason"), ("hours", "Hours (empty = forever)")]),
         ("unban", "Unban", [("player", "Player name or ID")]),
         ("mute", "Voice mute", [("player", "Player name or ID"), ("reason", "Reason"), ("minutes", "Minutes (empty = forever)")]),
@@ -3557,4 +3582,4 @@ if __name__ == "__main__":
     print("  If you use this, please star the repo — costs nothing, helps a ton:")
     print("  https://github.com/Xera-Games-LLC/Xera-Company-Backend")
     print("=" * 70)
-    app.run(debug=env("DEBUG") == "1", host="0.0.0.0", port=5000)
+    app.run(debug=env("DEBUG") == "1", host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))

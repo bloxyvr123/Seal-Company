@@ -1,0 +1,17 @@
+# Render. Click New > Blueprint and pick this repo. The disk needs a paid plan,
+# and without a disk every account is lost whenever the server restarts.
+services:
+  - type: web
+    name: yaacc
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/status
+    disk:
+      name: yaacc-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: YAACC_DATA_DIR
+        value: /data
+      - key: YAACC_ADMIN_SECRET
+        generateValue: true

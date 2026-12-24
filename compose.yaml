@@ -1,0 +1,23 @@
+# Your own server or VPS, with HTTPS set up automatically. Put DOMAIN and your
+# YAACC_* settings in a .env file next to this one, then: docker compose up -d --build
+services:
+  yaacc:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      YAACC_DATA_DIR: /data
+    volumes:
+      - yaacc_data:/data
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to yaacc:8080
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy_data:/data
+volumes:
+  yaacc_data:
+  caddy_data:
