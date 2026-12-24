@@ -1023,24 +1023,42 @@ def get_research_node_price(node_id):
 load_items_catalog()
 
 
-def unlock_all_avatar_items(user_id):
-    if not AVATAR_ITEMS:
-        return
-    db       = get_db()
-    row      = db.execute(
-        "SELECT value FROM storage WHERE user_id = ? AND collection = 'user_inventory' AND key = 'avatar'",
-        (user_id,)
-    ).fetchone()
-    inv      = json.loads(row["value"]) if row else {"items": []}
-    existing = set(inv.get("items", []))
-    new_items = [i for i in AVATAR_ITEMS.keys() if i not in existing]
-    if new_items:
-        inv["items"] = list(existing) + new_items
-        db.execute(
-            "UPDATE storage SET value = ?, version = ?, update_time = ? WHERE user_id = ? AND collection = 'user_inventory' AND key = 'avatar'",
-            (json.dumps(inv), make_version(), iso_now(), user_id)
-        )
-        db.commit()
+def free_avatar_items():
+    """Cosmetics everyone gets: those that aren't sold, alone or in a set."""
+    sold = {i for i, item in AVATAR_ITEMS.items() if item.get("hardPrice")}
+    sold.update(part for i in list(sold) for part in AVATAR_ITEMS[i].get("subItemsFlat", []))
+    return [i for i in AVATAR_ITEMS if i not in sold]
+
+def grant_avatar_items(user_id, item_ids):
+    """Add cosmetics, and the parts they're made of, to a player's inventory."""
+    inv   = read_storage(user_id, "user_inventory", "avatar", {"items": []})
+    items = inv.setdefault("items", [])
+    owned = set(items)
+    for item_id in item_ids:
+        for part in [item_id, *AVATAR_ITEMS.get(item_id, {}).get("subItemsFlat", [])]:
+            if part not in owned:
+                owned.add(part)
+                items.append(part)
+    write_storage(user_id, "user_inventory", "avatar", inv)
+    return items
+
+def avatar_items_price(item_ids, owned):
+    """Price of the items a player doesn't own. Parts of a set that is in the
+    same purchase are included in the set."""
+    included = {part for i in item_ids for part in AVATAR_ITEMS.get(i, {}).get("subItemsFlat", [])}
+    return sum(get_avatar_item_price(i) for i in set(item_ids) - set(owned) - included)
+
+def spend_hard_currency(user_id, price):
+    cur = get_db().execute("UPDATE wallets SET hard_currency = hard_currency - ? WHERE user_id = ? AND hard_currency >= ?",
+                           (price, user_id, price))
+    get_db().commit()
+    return cur.rowcount > 0
+
+def unlock_avatar_items(user_id, everything):
+    owned   = set(read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", []))
+    missing = [i for i in (AVATAR_ITEMS if everything else free_avatar_items()) if i not in owned]
+    if missing:
+        grant_avatar_items(user_id, missing)
 
 def unlock_all_research_nodes(user_id):
     if not RESEARCH_NODES:
@@ -1080,7 +1098,7 @@ def _authenticate(custom_id, username):
     if active_ban(user_id):
         return None, ban_response(user_id), 403
 
-    unlock_all_avatar_items(user_id)
+    unlock_avatar_items(user_id, everything=is_weekend_est() or is_dev)
     if is_weekend_est() or is_dev:
         unlock_all_research_nodes(user_id)
     else:
@@ -1468,6 +1486,21 @@ def storage_read_by_ids():
         results = [serialize_storage_object(dict(r)) for r in db.execute("SELECT * FROM storage WHERE user_id = ?", (user_id,)).fetchall()]
     return jsonify({"objects": results})
 
+def added_unlocks(user_id, collection, key, value):
+    """Cosmetics or research a storage write would unlock. Only this server
+    should add those, when they're bought or given."""
+    field = {"avatar": "items", "research": "nodes"}.get(key) if collection == "user_inventory" else None
+    if not field:
+        return []
+    try:
+        new = json.loads(value)[field]
+        new = {i for i in new if isinstance(i, str)}
+    except (ValueError, TypeError, KeyError, IndexError):
+        return []
+    old = read_storage(user_id, collection, key, {})
+    old = old.get(field, []) if isinstance(old, dict) else []
+    return sorted(new - {i for i in old if isinstance(i, str)})
+
 @app.route("/v2/storage", methods=["PUT"])
 def storage_write_bulk():
     user_id = extract_uid_from_token()
@@ -1484,6 +1517,9 @@ def storage_write_bulk():
         value = to_text(obj.get("value")) or "{}"
         pread  = to_int(obj.get("permission_read"), 1)
         pwrite = to_int(obj.get("permission_write"), 1)
+        added = added_unlocks(user_id, coll, key, value)
+        if added and not is_weekend_est() and flag_cheat(user_id, "edited own inventory", f"added {', '.join(added)[:200]}"):
+            continue
         ver = make_version()
         db.execute("""
             INSERT INTO storage (user_id,collection,key,value,version,permission_read,permission_write,create_time,update_time)
@@ -1622,23 +1658,14 @@ def purchase_avatar_items():
     wallet   = fetch_wallet(user_id)
     owned    = read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", [])
     if not is_weekend_est():
-        total_price = sum(get_avatar_item_price(i) for i in set(item_ids) - set(owned))
-        if total_price > 0 and serialize_wallet(wallet, user_id)["hardCurrency"] < total_price:
+        if not spend_hard_currency(user_id, avatar_items_price(item_ids, owned)):
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
-        if total_price > 0:
-            db.execute("UPDATE wallets SET hard_currency = hard_currency - ? WHERE user_id = ?", (total_price, user_id))
-            db.commit()
-    row = db.execute("SELECT value FROM storage WHERE user_id = ? AND collection = 'user_inventory' AND key = 'avatar'", (user_id,)).fetchone()
-    inv = json.loads(row["value"]) if row else {"items": []}
-    for item_id in item_ids:
-        if item_id not in inv.get("items", []):
-            inv.setdefault("items", []).append(item_id)
-    write_storage(user_id, "user_inventory", "avatar", inv)
+    items  = grant_avatar_items(user_id, item_ids)
     wallet = fetch_wallet(user_id)
     return jsonify({"payload": json.dumps({
         "succeeded": True, "errorCode": "None",
         "wallet": serialize_wallet(wallet, user_id),
-        "inventoryAvatarItems": inv.get("items", []),
+        "inventoryAvatarItems": items,
     })})
 
 
@@ -1724,23 +1751,17 @@ def store_buy_avatar():
     wallet  = fetch_wallet(user_id)
     owned   = read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", [])
     if not is_weekend_est() and item_id not in owned:
-        real_price = get_avatar_item_price(item_id) if isinstance(item_id, str) else 0
+        real_price = get_avatar_item_price(item_id)
         if price < real_price and flag_cheat(user_id, "wrong price", f"{item_id}: sent {price}, costs {real_price}"):
             price = real_price
-        if wallet["hard_currency"] < price:
+        if not spend_hard_currency(user_id, price):
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
-        db.execute("UPDATE wallets SET hard_currency = hard_currency - ? WHERE user_id = ?", (price, user_id))
-        db.commit()
-    row = db.execute("SELECT value FROM storage WHERE user_id = ? AND collection = 'user_inventory' AND key = 'avatar'", (user_id,)).fetchone()
-    inv = json.loads(row["value"]) if row else {"items": []}
-    if item_id and item_id not in inv.get("items", []):
-        inv.setdefault("items", []).append(item_id)
-        write_storage(user_id, "user_inventory", "avatar", inv)
+    items  = grant_avatar_items(user_id, [item_id] if item_id else [])
     wallet = fetch_wallet(user_id)
     return jsonify({"payload": json.dumps({
         "succeeded": True, "errorCode": "None",
         "wallet": serialize_wallet(wallet, user_id),
-        "inventoryAvatarItems": inv.get("items", []),
+        "inventoryAvatarItems": items,
     })})
 
 @app.route("/v2/rpc/wallet.update", methods=["POST", "GET"])
@@ -2236,11 +2257,7 @@ def promo_code_redeem():
         db.execute("UPDATE wallets SET soft_currency = soft_currency + ?, hard_currency = hard_currency + ?, research_points = research_points + ? WHERE user_id = ?",
                    (reward_soft, reward_hard, reward_rp, user_id))
     if reward_avatar_items:
-        inv = read_storage(user_id, "user_inventory", "avatar", {"items": []})
-        for item in reward_avatar_items:
-            if item not in inv.get("items", []):
-                inv.setdefault("items", []).append(item)
-        write_storage(user_id, "user_inventory", "avatar", inv)
+        grant_avatar_items(user_id, reward_avatar_items)
     if reward_research_items:
         inv = read_storage(user_id, "user_inventory", "research", {"nodes": []})
         for node in reward_research_items:
@@ -2811,11 +2828,7 @@ def purchase_validate():
             db.execute("UPDATE wallets SET soft_currency = soft_currency + ?, hard_currency = hard_currency + ?, research_points = research_points + ? WHERE user_id = ?",
                        (reward_soft, reward_hard, reward_research, user_id))
         if reward_avatar:
-            inv = read_storage(user_id, "user_inventory", "avatar", {"items": []})
-            for item in reward_avatar:
-                if item not in inv.get("items", []):
-                    inv.setdefault("items", []).append(item)
-            write_storage(user_id, "user_inventory", "avatar", inv)
+            grant_avatar_items(user_id, reward_avatar)
         db.commit()
     return jsonify({"payload": json.dumps({"valid": True, "newPurchase": is_new, "id": transaction_id})})
 

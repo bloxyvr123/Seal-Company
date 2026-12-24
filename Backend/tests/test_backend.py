@@ -379,8 +379,11 @@ def test_deleted_account_must_log_in_again(client):
 
 def test_owned_items_are_not_charged_again(client, economy):
     p = Player(client, "Ann")
-    before = p.wallet()
     item = "acc_ear_l_earring_banana"
+    start = p.wallet()["hardCurrency"]
+    p.rpc("purchase.avatarItems", {"itemIDs": [item, item]})
+    before = p.wallet()
+    assert start - before["hardCurrency"] == 400
     assert p.rpc("purchase.avatarItems", {"itemIDs": [item, item]})["wallet"] == before
     assert p.rpc("store.buyAvatar", {"itemId": item, "price": 400})["wallet"] == before
 
@@ -577,8 +580,6 @@ def test_anticheat_prices(client, economy, monkeypatch):
     item = next(i for i, d in backend.AVATAR_ITEMS.items() if 0 < d.get("hardPrice", 0) <= 1000)
     monkeypatch.setattr(backend, "ANTICHEAT", "block")
     p = Player(client, "Ann")
-    owned = backend.read_storage
-    monkeypatch.setattr(backend, "read_storage", lambda u, c, k, d=None: {"items": []} if k == "avatar" else owned(u, c, k, d))
     before = p.wallet()["hardCurrency"]
     p.rpc("store.buyAvatar", {"itemId": item, "price": 0})
     assert before - p.wallet()["hardCurrency"] == backend.AVATAR_ITEMS[item]["hardPrice"]
@@ -656,3 +657,60 @@ def test_gameplay_items_cost_money(client):
     assert buy(mystery=1)["succeeded"]
     calls = client.get("/admin/versions", headers=ADMIN).json["unsupportedCalls"]
     assert any("purchase.gameplayItems" in c["call"] for c in calls)
+
+
+def cosmetics(player):
+    objects = player.call("GET", "/v2/storage/user_inventory").json["objects"]
+    return set(json.loads(next(o["value"] for o in objects if o["key"] == "avatar"))["items"])
+
+
+OUTFIT = "outfit_animatronic_blue"
+
+
+def test_only_sold_cosmetics_are_locked(client):
+    owned  = cosmetics(Player(client, "Ann"))
+    priced = {i for i, d in backend.AVATAR_ITEMS.items() if d.get("hardPrice")}
+    parts  = {s for i in priced for s in backend.AVATAR_ITEMS[i].get("subItemsFlat", [])}
+    assert {"animal_gorilla", "bp_head_gorilla", "bp_torso_gorilla", "animal_axolotl"} <= owned
+    print(len(owned), "free,", len(set(backend.AVATAR_ITEMS) - owned), "locked")
+    # Anything nobody could ever buy has to be free.
+    assert set(backend.AVATAR_ITEMS) - owned <= priced | parts
+    assert OUTFIT not in owned
+
+
+@pytest.mark.parametrize("extra", [[], backend.AVATAR_ITEMS[OUTFIT]["subItemsFlat"]])
+def test_buying_an_outfit_includes_its_parts(client, extra):
+    p = Player(client, "Ann")
+    before = p.wallet()["hardCurrency"]
+    res = p.rpc("purchase.avatarItems", {"itemIDs": [OUTFIT, *extra]})
+    assert before - res["wallet"]["hardCurrency"] == backend.AVATAR_ITEMS[OUTFIT]["hardPrice"]
+    assert {OUTFIT, *backend.AVATAR_ITEMS[OUTFIT]["subItemsFlat"]} <= cosmetics(p)
+    Player(client, "Ann")
+    assert OUTFIT in cosmetics(p), "still owned after logging in again"
+
+
+def test_cosmetics_need_enough_money(client):
+    p = Player(client, "Ann")
+    p.rpc("wallet.update", {"hardCurrency": 5})
+    assert p.rpc("purchase.avatarItems", {"itemIDs": [OUTFIT]})["errorCode"] == "InsufficientFunds"
+    assert p.rpc("store.buyAvatar", {"itemId": OUTFIT, "price": 2160})["errorCode"] == "InsufficientFunds"
+    assert OUTFIT not in cosmetics(p) and p.wallet()["hardCurrency"] == 5
+
+
+def test_existing_cosmetics_are_kept(client, monkeypatch):
+    monkeypatch.setattr(backend, "UNLIMITED_MODE", "always")
+    everything = cosmetics(Player(client, "Ann"))
+    assert everything == set(backend.AVATAR_ITEMS)
+    monkeypatch.setattr(backend, "UNLIMITED_MODE", "never")
+    assert cosmetics(Player(client, "Ann")) == everything
+
+
+def test_editing_own_inventory_is_flagged(client, monkeypatch):
+    p = Player(client, "Ann")
+    write = lambda items: p.call("PUT", "/v2/storage", json={"objects": [
+        {"collection": "user_inventory", "key": "avatar", "value": json.dumps({"items": items})}]})
+    write(sorted(cosmetics(p)))
+    assert cheat_flags(client) == {}
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    write([OUTFIT])
+    assert OUTFIT not in cosmetics(p) and cheat_flags(client) == {"edited own inventory": 1}
