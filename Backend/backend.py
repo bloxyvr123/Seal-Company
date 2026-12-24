@@ -12,7 +12,7 @@ I highly reccomend using PythonAnywhere for this.
 I will not support people in setting up the server or redirecting animal company to their backend, thats on you.
 """
 
-from flask import Flask, request, jsonify, g, send_file, render_template_string
+from flask import Flask, request, jsonify, g, redirect, send_file, render_template_string
 import json
 import secrets
 import base64
@@ -166,6 +166,17 @@ TEST_MODE               = env("TEST_MODE") == "1"
 #   "log"   - only show the result on the /admin player list (default)
 #   "block" - also stop those players from using the server
 ROOT_CHECK              = env("ROOT_CHECK", "log").lower()
+
+# What to do about impossible-looking requests. See /admin, "Cheat flags".
+#   "off"   - no checks
+#   "log"   - only list them on /admin (default)
+#   "block" - also refuse them. Nobody is ever banned automatically
+ANTICHEAT               = env("ANTICHEAT", "log").lower()
+
+# Limits for the checks above, per player. Money limits count each currency
+# separately and don't apply while money is unlimited.
+MAX_GAIN_PER_HOUR       = int(env("MAX_GAIN_PER_HOUR", "250000").replace(",", ""))
+MAX_REQUESTS_PER_MINUTE = int(env("MAX_REQUESTS_PER_MINUTE", "600").replace(",", ""))
 
 # Your own username or user ID. While set, unsupported requests from that player
 # are saved in full, to work out what a new game version sends. Leave it empty
@@ -475,6 +486,31 @@ def init_db():
             checked_at INTEGER NOT NULL DEFAULT 0,
             allowed    INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS cheat_flags (
+            user_id   TEXT NOT NULL,
+            kind      TEXT NOT NULL,
+            detail    TEXT NOT NULL,
+            count     INTEGER NOT NULL DEFAULT 1,
+            last_seen INTEGER NOT NULL,
+            PRIMARY KEY (user_id, kind)
+        );
+        CREATE TABLE IF NOT EXISTS hourly_gains (
+            user_id  TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            hour     INTEGER NOT NULL,
+            total    INTEGER NOT NULL,
+            PRIMARY KEY (user_id, currency)
+        );
+        CREATE TABLE IF NOT EXISTS companion_codes (
+            user_id    TEXT PRIMARY KEY,
+            code       TEXT NOT NULL UNIQUE,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS companion_links (
+            token_hash TEXT PRIMARY KEY,
+            user_id    TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS test_replies (
             rpc     TEXT PRIMARY KEY,
             payload TEXT NOT NULL
@@ -675,6 +711,54 @@ def add_currency(user_id, soft=0, hard=0, research=0):
         "UPDATE wallets SET soft_currency = MAX(0, soft_currency + ?), hard_currency = MAX(0, hard_currency + ?),"
         " research_points = MAX(0, research_points + ?) WHERE user_id = ?",
         (soft, hard, research, user_id))
+
+def flag_cheat(user_id, kind, detail):
+    """List something suspicious on /admin. Returns True if it should be refused."""
+    if ANTICHEAT == "off":
+        return False
+    db = get_db()
+    db.execute("""
+        INSERT INTO cheat_flags (user_id, kind, detail, last_seen) VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id, kind) DO UPDATE SET
+            count = count + 1, detail = excluded.detail, last_seen = excluded.last_seen
+    """, (user_id, kind, detail, int(time.time())))
+    db.commit()
+    print(f"[ANTICHEAT] {kind}, player: {user_id}, {detail}")
+    return ANTICHEAT == "block"
+
+def gain_allowed(user_id, **gains):
+    """Check money the game says a player earned against the hourly limit."""
+    if ANTICHEAT == "off":
+        return True
+    db, hour = get_db(), int(time.time()) // 3600
+    totals = {}
+    for currency, amount in gains.items():
+        if amount <= 0:
+            continue
+        row = db.execute("SELECT total FROM hourly_gains WHERE user_id = ? AND currency = ? AND hour = ?",
+                         (user_id, currency, hour)).fetchone()
+        totals[currency] = amount + (row["total"] if row else 0)
+        if totals[currency] > MAX_GAIN_PER_HOUR and flag_cheat(
+                user_id, f"too much {currency} currency", f"{totals[currency]} in one hour"):
+            return False
+    for currency, total in totals.items():
+        db.execute("INSERT OR REPLACE INTO hourly_gains (user_id, currency, hour, total) VALUES (?, ?, ?, ?)",
+                   (user_id, currency, hour, total))
+    db.commit()
+    return True
+
+_request_counts = {"minute": 0, "players": {}}
+
+def too_many_requests(user_id):
+    """Counted per worker process, so the real limit can be a little higher."""
+    minute = int(time.time()) // 60
+    if _request_counts["minute"] != minute:
+        _request_counts.update(minute=minute, players={})
+    players = _request_counts["players"]
+    players[user_id] = players.get(user_id, 0) + 1
+    if players[user_id] == MAX_REQUESTS_PER_MINUTE + 1:
+        flag_cheat(user_id, "too many requests", f"over {MAX_REQUESTS_PER_MINUTE} in a minute")
+    return ANTICHEAT == "block" and players[user_id] > MAX_REQUESTS_PER_MINUTE
 
 def get_client_ip():
     return request.headers.get("X-Forwarded-For", request.remote_addr)
@@ -1585,7 +1669,7 @@ def mining_collect():
     hard_currency  = to_amount(payload.get("hardCurrency", 0))
     research_points = to_amount(payload.get("researchPoints", 0))
     db = get_db()
-    if not is_weekend_est() and (hard_currency or research_points):
+    if not is_weekend_est() and (hard_currency or research_points) and gain_allowed(user_id, hard=hard_currency, research=research_points):
         db.execute("UPDATE wallets SET hard_currency = hard_currency + ?, research_points = research_points + ? WHERE user_id = ?",
                    (hard_currency, research_points, user_id))
         db.commit()
@@ -1605,7 +1689,7 @@ def mining_sell():
     payload     = rpc_fields(request)
     total_value = sum(to_amount(item.get("value", 0)) for item in payload.get("items", []))
     db          = get_db()
-    if not is_weekend_est() and total_value:
+    if not is_weekend_est() and total_value and gain_allowed(user_id, soft=total_value):
         db.execute("UPDATE wallets SET soft_currency = soft_currency + ? WHERE user_id = ?", (total_value, user_id))
         db.commit()
     wallet = fetch_wallet(user_id)
@@ -1642,6 +1726,9 @@ def store_buy_avatar():
     wallet  = fetch_wallet(user_id)
     owned   = read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", [])
     if not is_weekend_est() and item_id not in owned:
+        real_price = get_avatar_item_price(item_id) if isinstance(item_id, str) else 0
+        if price < real_price and flag_cheat(user_id, "wrong price", f"{item_id}: sent {price}, costs {real_price}"):
+            price = real_price
         if wallet["hard_currency"] < price:
             return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
         db.execute("UPDATE wallets SET hard_currency = hard_currency - ? WHERE user_id = ?", (price, user_id))
@@ -1674,7 +1761,10 @@ def wallet_update():
         if field in payload:
             sets.append(f"{col} = ?")
             vals.append(to_amount(payload[field]))
-    if sets:
+    wallet = fetch_wallet(user_id)
+    gains  = {name: to_amount(payload.get(field, 0)) - wallet[f"{name}_{suffix}"] for name, field, suffix in
+              (("soft", "softCurrency", "currency"), ("hard", "hardCurrency", "currency"), ("research", "researchPoints", "points"))}
+    if sets and gain_allowed(user_id, **gains):
         vals.append(user_id)
         db.execute(f"UPDATE wallets SET {', '.join(sets)} WHERE user_id = ?", vals)
         db.commit()
@@ -1692,7 +1782,8 @@ def update_wallet_currency():
     amount  = to_int(payload.get("amount", 0))
     db      = get_db()
     wallet  = fetch_wallet(user_id)
-    if amount != 0 and not is_weekend_est():
+    currency = "soft" if "Soft" in request.path else "hard" if "Hard" in request.path else "research"
+    if amount != 0 and not is_weekend_est() and gain_allowed(user_id, **{currency: amount}):
         if "Soft" in request.path:
             db.execute("UPDATE wallets SET soft_currency = ? WHERE user_id = ?",
                        (max(0, wallet["soft_currency"] + amount), user_id))
@@ -1737,7 +1828,7 @@ def fish_update_wallet():
     payload = rpc_fields(request)
     amount  = to_int(payload.get("amount", 0))
     db      = get_db()
-    if amount != 0 and not is_weekend_est():
+    if amount != 0 and not is_weekend_est() and gain_allowed(user_id, fish=amount):
         db.execute("UPDATE wallets SET fish_currency = MAX(0, fish_currency + ?) WHERE user_id = ?", (amount, user_id))
         db.commit()
     wallet  = fetch_wallet(user_id)
@@ -2449,8 +2540,11 @@ def room_ban_user():
 
 @app.route("/v2/rpc/mobile.getPairingCode", methods=["GET", "POST"])
 def mobile_get_pairing_code():
-    now = int(time.time())
-    return jsonify({"payload": json.dumps({"pairingCode": secrets.token_hex(4).upper(), "expiresAt": now + 300, "errorCode": 0})})
+    user_id = extract_uid_from_token()
+    if not user_id:
+        return jsonify({"error": "unauthorized"}), 401
+    code, expires_at = new_companion_code(user_id)
+    return jsonify({"payload": json.dumps({"pairingCode": code, "expiresAt": expires_at, "errorCode": 0})})
 
 @app.route("/v2/rpc/mobile.startLinkDevice", methods=["POST", "GET"])
 def mobile_start_link():
@@ -2534,10 +2628,14 @@ def list_friends():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"error": "unauthorized"}), 401
+    state = request.args.get("state", "")
+    return jsonify({"friends": friends_of(user_id, to_int(state) if state.isdigit() else None), "cursor": ""})
+
+def friends_of(user_id, state=None):
     sql, args = "SELECT * FROM friends WHERE user_id = ?", [user_id]
-    if request.args.get("state", "").isdigit():
+    if state is not None:
         sql += " AND state = ?"
-        args.append(to_int(request.args["state"]))
+        args.append(state)
     result = []
     for row in get_db().execute(sql + " ORDER BY state, update_time DESC", args).fetchall():
         friend = fetch_user(row["friend_id"])
@@ -2545,7 +2643,7 @@ def list_friends():
             user = serialize_user(friend)
             user["online"] = user["online"] and row["state"] == FRIEND
             result.append({"user": user, "state": row["state"], "update_time": row["update_time"]})
-    return jsonify({"friends": result, "cursor": ""})
+    return result
 
 @app.route("/v2/friend", methods=["POST"])
 def add_friends():
@@ -2875,6 +2973,8 @@ def check_player():
         return None
     if active_ban(user_id):
         return ban_response(user_id), 403
+    if too_many_requests(user_id):
+        return jsonify({"error": "too_many_requests", "message": "Slow down and try again in a minute."}), 429
     # Logging in and re-checking stay open, so a repaired headset can get back in.
     if root_blocked(user_id) and not request.path.startswith(("/v2/account/authenticate/", "/v2/account/session/", "/v2/rpc/attest.", "/api/v1/preauth")):
         return jsonify({"error": "untrusted_device", "message": ROOT_MESSAGE}), 403
@@ -2963,6 +3063,101 @@ def home():
 
 
 # +-------------------------------------------------------------------------+
+# ✦  COMPANION PAGE                                                        ✦
+# +-------------------------------------------------------------------------+
+# A phone page where players can look at their account. A one-time code links
+# the phone. The link can only view things, it is not a game login.
+
+COMPANION_COOKIE       = "yaacc_companion"
+COMPANION_LINK_SECONDS = 90 * 86400
+
+def new_companion_code(user_id):
+    code, expires_at = secrets.token_hex(4).upper(), int(time.time()) + 300
+    get_db().execute("INSERT OR REPLACE INTO companion_codes (user_id, code, expires_at) VALUES (?, ?, ?)",
+                     (user_id, code, expires_at))
+    get_db().commit()
+    return code, expires_at
+
+def _companion_token_hash():
+    return hashlib.sha256(request.cookies.get(COMPANION_COOKIE, "").encode()).hexdigest()
+
+def companion_user():
+    row = get_db().execute("SELECT user_id FROM companion_links WHERE token_hash = ? AND expires_at > ?",
+                           (_companion_token_hash(), int(time.time()))).fetchone()
+    return fetch_user(row["user_id"]) if row else None
+
+@app.route("/companion", methods=["GET"])
+def companion_page(error="", status=200):
+    user = companion_user()
+    info = {}
+    if user:
+        user_id = user["user_id"]
+        ban     = active_ban(user_id)
+        streak  = get_db().execute("SELECT streak, best FROM login_streaks WHERE user_id = ?", (user_id,)).fetchone()
+        info = {
+            "name":    display_name(user["username"]),
+            "banned":  bool(ban),
+            "reason":  ban["reason"] if ban else "",
+            "wallet":  serialize_wallet(fetch_wallet(user_id)),
+            "streak":  streak,
+            "friends": sorted(friends_of(user_id, FRIEND), key=lambda f: not f["user"]["online"]),
+            "notes":   get_db().execute("SELECT subject, create_time FROM notifications WHERE user_id = ?"
+                                        " ORDER BY seq DESC LIMIT 10", (user_id,)).fetchall(),
+        }
+    page = render_template_string("<!doctype html><title>{{ server }} companion</title>" + PAGE_STYLE + """
+<h1>{{ server }} companion</h1>
+{% if error %}<p role="alert"><b>{{ error }}</b></p>{% endif %}
+{% if not name %}
+<form method="post" action="/companion/link"><label>Your code<br>
+<input name="code" required autocomplete="off" autocapitalize="characters" maxlength="12"></label> <button>Link this phone</button></form>
+<p>Get a code from the phone linking screen in the game, or ask the server owner. Codes last 5 minutes.</p>
+{% else %}
+<h2>{{ name }}</h2>
+{% if banned %}<p><b>You are banned.</b> {{ reason }}</p>{% endif %}
+<table>
+<tr><th>Soft currency</th><td>{{ "{:,}".format(wallet.softCurrency) }}</td></tr>
+<tr><th>Hard currency</th><td>{{ "{:,}".format(wallet.hardCurrency) }}</td></tr>
+<tr><th>Research points</th><td>{{ "{:,}".format(wallet.researchPoints) }}</td></tr>
+{% if streak %}<tr><th>Login streak</th><td>{{ streak.streak }} (best {{ streak.best }})</td></tr>{% endif %}
+</table>
+<h2>Friends</h2>
+{% if friends %}<table>{% for f in friends %}<tr><td>{{ f.user.username }}</td><td>{{ "Online" if f.user.online else "Offline" }}</td></tr>{% endfor %}</table>
+{% else %}<p>No friends yet.</p>{% endif %}
+<h2>Messages</h2>
+{% if notes %}<table>{% for n in notes %}<tr><td>{{ n.subject }}</td><td>{{ n.create_time[:10] }}</td></tr>{% endfor %}</table>
+{% else %}<p>No messages.</p>{% endif %}
+<form method="post" action="/companion/unlink"><button>Unlink this phone</button></form>
+{% endif %}""", server=SERVER_NAME, error=error, **info)
+    return page, status, {"Cache-Control": "no-store"}
+
+@app.route("/companion/link", methods=["POST"])
+def companion_link():
+    code = request.form.get("code", "").strip().upper()
+    db, now = get_db(), int(time.time())
+    row = db.execute("SELECT user_id FROM companion_codes WHERE code = ? AND expires_at > ?", (code, now)).fetchone()
+    # Deleting it is what claims it, so two phones can't use the same code.
+    if not row or not db.execute("DELETE FROM companion_codes WHERE code = ?", (code,)).rowcount:
+        return companion_page("That code is wrong or has expired.", 400)
+    token = secrets.token_urlsafe(32)
+    db.execute("DELETE FROM companion_links WHERE expires_at <= ?", (now,))
+    db.execute("INSERT INTO companion_links (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+               (hashlib.sha256(token.encode()).hexdigest(), row["user_id"], now + COMPANION_LINK_SECONDS))
+    db.commit()
+    response = redirect("/companion", 303)
+    response.set_cookie(COMPANION_COOKIE, token, max_age=COMPANION_LINK_SECONDS, path="/companion", httponly=True, samesite="Lax",
+                        secure=request.is_secure or request.headers.get("X-Forwarded-Proto") == "https")
+    return response
+
+@app.route("/companion/unlink", methods=["POST"])
+def companion_unlink():
+    get_db().execute("DELETE FROM companion_links WHERE token_hash = ?", (_companion_token_hash(),))
+    get_db().commit()
+    response = redirect("/companion", 303)
+    response.delete_cookie(COMPANION_COOKIE, path="/companion")
+    return response
+
+
+# +-------------------------------------------------------------------------+
 # ✦  ADMIN                                                                 ✦
 # +-------------------------------------------------------------------------+
 
@@ -3034,6 +3229,31 @@ def admin_versions():
     calls = db.execute("SELECT * FROM unsupported_calls ORDER BY count DESC LIMIT 200").fetchall()
     replies = {row["rpc"]: json.loads(row["payload"]) for row in db.execute("SELECT * FROM test_replies").fetchall()}
     return jsonify({"playersByVersion": players, "testReplies": replies, "unsupportedCalls": [{**dict(c), "fields": json.loads(c["fields"])} for c in calls]})
+
+@app.route("/admin/cheats", methods=["GET"])
+def admin_cheats():
+    rows = get_db().execute("""
+        SELECT u.username, c.* FROM cheat_flags c JOIN users u USING (user_id)
+        ORDER BY c.last_seen DESC LIMIT 200""").fetchall()
+    return jsonify({"mode": ANTICHEAT, "flags": [dict(r) for r in rows]})
+
+@app.route("/admin/cheats/clear", methods=["POST"])
+def admin_cheats_clear():
+    target = admin_target(safe_json_body(request))
+    if not target:
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
+    cur = get_db().execute("DELETE FROM cheat_flags WHERE user_id = ?", (target["user_id"],))
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "cleared": cur.rowcount})
+
+@app.route("/admin/companion", methods=["POST"])
+def admin_companion():
+    """Make a companion code for a player whose game doesn't show one."""
+    target = admin_target(safe_json_body(request))
+    if not target:
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
+    code, expires_at = new_companion_code(target["user_id"])
+    return jsonify({"ok": True, "player": target["username"], "code": code, "expiresAt": expires_at})
 
 def set_headset_allowed(allowed):
     target = admin_target(safe_json_body(request))
@@ -3197,7 +3417,7 @@ def admin_page():
 {% if test_mode %}<p><b>Test mode is on.</b> Meta checks are off and new players get random names. Turn off YAACC_TEST_MODE before going public.</p>{% endif %}
 {% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
 <label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
-<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button></p>
+<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button> <button data-get="cheats">Cheat flags</button></p>
 <pre id="out" aria-live="polite">Enter the secret, then pick something.</pre>
 {% for path, title, fields in forms %}<form data-post="{{ path }}"><fieldset><legend>{{ title }}</legend>
 {% for f, label in fields %}<label>{{ label }}<br><input name="{{ f }}"></label><br>{% endfor %}
@@ -3226,6 +3446,8 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
         ("unmute", "Voice unmute", [("player", "Player name or ID")]),
         ("headset/allow", "Allow rooted headset", [("player", "Player name or ID")]),
         ("headset/reset", "Stop allowing rooted headset", [("player", "Player name or ID")]),
+        ("cheats/clear", "Clear cheat flags", [("player", "Player name or ID")]),
+        ("companion", "Make companion code", [("player", "Player name or ID")]),
         ("reports/close", "Close reports about a player", [("player", "Player name or ID")]),
         ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
         ("announce", "Announce", [("message", "Message to everyone")]),

@@ -533,3 +533,105 @@ def test_test_mode(client, monkeypatch):
     monkeypatch.setattr(backend, "TEST_MODE", False)
     assert not check()
     assert b"Test mode is on" not in client.get("/admin").data
+
+
+def cheat_flags(client):
+    return {f["kind"]: f["count"] for f in client.get("/admin/cheats", headers=ADMIN).json["flags"]}
+
+
+GAINS = [("mining.collect", {"hardCurrency": 80}, "hardCurrency"), ("mining.sell", {"items": [{"value": 80}]}, "softCurrency"),
+         ("updateWalletSoftCurrency", {"amount": 80}, "softCurrency"), ("updateWalletResearchPoints", {"amount": 80}, "researchPoints")]
+
+
+@pytest.mark.parametrize("rpc, payload, currency", GAINS)
+def test_anticheat_money(client, economy, monkeypatch, rpc, payload, currency):
+    monkeypatch.setattr(backend, "MAX_GAIN_PER_HOUR", 100)
+    p = Player(client, "Ann")
+    start = p.wallet()[currency]
+    p.rpc(rpc, payload)
+    assert cheat_flags(client) == {}
+    p.rpc(rpc, payload)
+    assert len(cheat_flags(client)) == 1 and p.wallet()[currency] == start + 160, "log mode only watches"
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    p.rpc(rpc, payload)
+    assert p.wallet()[currency] == start + 160
+    assert client.post("/admin/cheats/clear", json={"player": "Ann"}, headers=ADMIN).json["cleared"] == 1
+    assert cheat_flags(client) == {}
+    later = backend.time.time() + 3600
+    monkeypatch.setattr(backend.time, "time", lambda: later)
+    p.rpc(rpc, payload)
+    assert p.wallet()[currency] == start + 240, "the limit resets every hour"
+
+
+def test_anticheat_wallet_update(client, economy, monkeypatch):
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    p = Player(client, "Ann")
+    before = p.wallet()
+    p.rpc("wallet.update", {"hardCurrency": 10**9})
+    assert p.wallet() == before and cheat_flags(client)
+    p.rpc("wallet.update", {"hardCurrency": 1})
+    assert p.wallet()["hardCurrency"] == 1, "spending is always fine"
+
+
+def test_anticheat_prices(client, economy, monkeypatch):
+    item = next(i for i, d in backend.AVATAR_ITEMS.items() if 0 < d.get("hardPrice", 0) <= 1000)
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    p = Player(client, "Ann")
+    owned = backend.read_storage
+    monkeypatch.setattr(backend, "read_storage", lambda u, c, k, d=None: {"items": []} if k == "avatar" else owned(u, c, k, d))
+    before = p.wallet()["hardCurrency"]
+    p.rpc("store.buyAvatar", {"itemId": item, "price": 0})
+    assert before - p.wallet()["hardCurrency"] == backend.AVATAR_ITEMS[item]["hardPrice"]
+    assert cheat_flags(client) == {"wrong price": 1}
+
+
+def test_anticheat_unlimited_money_is_not_flagged(client):
+    p = Player(client, "Ann")
+    p.rpc("wallet.update", {"hardCurrency": 10**9})
+    p.rpc("mining.collect", {"hardCurrency": 10**9})
+    assert cheat_flags(client) == {}
+
+
+def test_anticheat_request_speed(client, monkeypatch):
+    monkeypatch.setattr(backend, "MAX_REQUESTS_PER_MINUTE", 3)
+    monkeypatch.setattr(backend, "_request_counts", {"minute": 0, "players": {}})
+    now = backend.time.time()
+    monkeypatch.setattr(backend.time, "time", lambda: now)
+    p = Player(client, "Ann")
+    calls = lambda: [p.call("GET", "/v2/account").status_code for _ in range(5)]
+    assert calls() == [200] * 5 and cheat_flags(client) == {"too many requests": 1}
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    assert calls() == [429] * 5
+    assert Player(client, "Bob").call("GET", "/v2/account").status_code == 200
+
+
+def test_companion(client):
+    p, friend = Player(client, "Ann"), Player(client, "<b>Bob")
+    p.call("POST", "/v2/friend", query_string={"ids": friend.id})
+    friend.call("POST", "/v2/friend", query_string={"ids": p.id})
+    phone, other = backend.app.test_client(), backend.app.test_client()
+    link = lambda who, code: who.post("/companion/link", data={"code": code}).status_code
+    code = p.rpc("mobile.getPairingCode")["pairingCode"]
+    assert link(phone, "WRONG") == 400 and b"Your code" in phone.get("/companion").data
+    assert link(phone, code.lower()) == 303
+    assert link(other, code) == 400, "a code works once"
+    page = phone.get("/companion").text
+    assert "Ann" in page and "&lt;b&gt;Bob" in page and "<b>Bob" not in page
+    assert "Ann" not in other.get("/companion").text
+    assert phone.get("/v2/account").status_code == 401, "the link is not a game login"
+    client.post("/admin/ban", json={"player": "Ann", "reason": "<i>spam"}, headers=ADMIN)
+    assert "You are banned" in phone.get("/companion").text
+    assert phone.post("/companion/unlink").status_code == 303
+    assert "Your code" in phone.get("/companion").text
+
+
+def test_companion_codes_expire_and_are_replaced(client, monkeypatch):
+    Player(client, "Ann")
+    make = lambda: client.post("/admin/companion", json={"player": "Ann"}, headers=ADMIN).json["code"]
+    phone = backend.app.test_client()
+    old, new = make(), make()
+    assert phone.post("/companion/link", data={"code": old}).status_code == 400
+    later = backend.time.time() + 301
+    monkeypatch.setattr(backend.time, "time", lambda: later)
+    assert phone.post("/companion/link", data={"code": new}).status_code == 400
+    assert client.post("/v2/rpc/mobile.getPairingCode", json={}).status_code == 401

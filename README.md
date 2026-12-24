@@ -31,6 +31,8 @@ Based on the [Xera Company Backend](https://github.com/Xera-Games-LLC/Xera-Compa
 - [9. Set up your Photon custom auth server](#9-set-up-your-photon-custom-auth-server)
 - [10. Steam (PC) setup](#10-steam-pc-setup)
 - [Root detector (Quest)](#root-detector-quest)
+- [Anticheat](#anticheat)
+- [Companion page](#companion-page)
 - [Known limits](#known-limits)
 - [Supporting other game versions](#supporting-other-game-versions)
 - [Running the tests](#running-the-tests)
@@ -157,6 +159,9 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 | `YAACC_META_ACCESS_TOKEN` | Used for Meta attestation and the [root detector](#root-detector-quest) |
 | `YAACC_TEST_MODE` | `1` skips Meta attestation and the root check, and gives new devices a random name. For testing your own APK only |
 | `YAACC_ROOT_CHECK` | `log` (default) shows headset results on `/admin`. `block` also keeps rooted headsets out |
+| `YAACC_ANTICHEAT` | `log` (default) lists suspicious players on `/admin`. `block` also refuses what they tried. `off` turns it off |
+| `YAACC_MAX_GAIN_PER_HOUR` | Most a player can earn of each currency per hour before the anticheat steps in. Default 250000 |
+| `YAACC_MAX_REQUESTS_PER_MINUTE` | Most requests per player per minute. Default 600 |
 | `YAACC_DEV_IP` | The IP that gets the in-game dev menu. Empty means nobody |
 | `YAACC_DEV_USERNAMES` | Comma separated names that get all research unlocked |
 | `YAACC_BANNED_USERNAMES`, `YAACC_BANNED_IPS` | Comma separated permanent blocks |
@@ -258,6 +263,24 @@ What it can't do:
 - It only works if the game sends its attestation while logged in. `not checked` means that hasn't happened. Those players are **not** blocked, so a modified game that skips the check gets through.
 - It doesn't work for Steam players.
 - It says nothing about whether the game itself was modified. Meta reports that too, but a repacked game always fails it, so it's ignored.
+
+## Anticheat
+
+The server watches for things a normal game shouldn't do:
+
+- earning more than `YAACC_MAX_GAIN_PER_HOUR` of one currency in an hour
+- buying an avatar item for less than it costs
+- sending more than `YAACC_MAX_REQUESTS_PER_MINUTE` requests in a minute
+
+Open `/admin` and click **Cheat flags** to see who did what. Start on `log`, play normally for a while, and raise the limits if honest players show up. Then set `YAACC_ANTICHEAT` to `block`. It never bans anyone by itself.
+
+The first two checks only run when money isn't unlimited, so set `YAACC_UNLIMITED_MODE` to `weekend` or `never` to use them. The server can't see what happens inside a room, so flying, speed and spawning cheats aren't detected.
+
+## Companion page
+
+Players can open `/companion` on your server's address from their phone to see their money, login streak, friends and messages. It's view only.
+
+They need a code, which works once and lasts 5 minutes. It comes from the phone linking screen in the game, or from **Make companion code** on `/admin`. This is YAACC's own page. The official Animal Company companion app is not supported.
 
 ## Known limits
 
