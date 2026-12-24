@@ -585,7 +585,8 @@ def test_anticheat_prices(client, economy, monkeypatch):
     assert cheat_flags(client) == {"wrong price": 1}
 
 
-def test_anticheat_unlimited_money_is_not_flagged(client):
+def test_anticheat_unlimited_money_is_not_flagged(client, monkeypatch):
+    monkeypatch.setattr(backend, "UNLIMITED_MODE", "always")
     p = Player(client, "Ann")
     p.rpc("wallet.update", {"hardCurrency": 10**9})
     p.rpc("mining.collect", {"hardCurrency": 10**9})
@@ -635,3 +636,23 @@ def test_companion_codes_expire_and_are_replaced(client, monkeypatch):
     monkeypatch.setattr(backend.time, "time", lambda: later)
     assert phone.post("/companion/link", data={"code": new}).status_code == 400
     assert client.post("/v2/rpc/mobile.getPairingCode", json={}).status_code == 401
+
+
+def test_money_is_earned_by_default(client):
+    assert backend.UNLIMITED_MODE == "never" and not client.get("/api/status").json["unlimitedMoney"]
+    start = Player(client, "Ann").wallet()
+    assert start["softCurrency"] == backend.WEEKDAY_STARTING_SOFT and start["hardCurrency"] < 10_000
+
+
+def test_gameplay_items_cost_money(client):
+    p = Player(client, "Ann")
+    item = next(i for i in backend.ITEMS_CATALOG if i["price"] > 200)
+    buy = lambda **payload: p.rpc("purchase.gameplayItems", payload)
+    assert buy(itemIDs=[item["id"]])["errorCode"] == "InsufficientFunds"
+    p.rpc("mining.sell", {"items": [{"value": item["price"] * 3}]})
+    before = p.wallet()["softCurrency"]
+    assert buy(itemIDs=[item["id"]] * 2)["wallet"]["softCurrency"] == before - 2 * item["price"]
+    assert buy(itemID=item["id"])["wallet"]["softCurrency"] == before - 3 * item["price"]
+    assert buy(mystery=1)["succeeded"]
+    calls = client.get("/admin/versions", headers=ADMIN).json["unsupportedCalls"]
+    assert any("purchase.gameplayItems" in c["call"] for c in calls)

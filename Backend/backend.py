@@ -185,10 +185,10 @@ CAPTURE_PLAYER          = env("CAPTURE_PLAYER")
 
 # ---- Currency / economy settings ---------------------------------------
 # When players get unlimited money and research:
-#   "always"  - all the time (default)
+#   "always"  - all the time
 #   "weekend" - Saturday and Sunday, US Eastern time
-#   "never"   - normal economy, players earn everything
-UNLIMITED_MODE          = env("UNLIMITED_MODE", "always").lower()
+#   "never"   - normal economy, players earn everything (default)
+UNLIMITED_MODE          = env("UNLIMITED_MODE", "never").lower()
 
 # Daily login rewards. Each day in a row moves one step along the list, and
 # the last step repeats. Missing a day starts over from the first.
@@ -226,11 +226,9 @@ WEEKDAY_STARTING_SOFT     = 100
 # Controls whether WEEKEND_* balances are active. See UNLIMITED_MODE above.
 
 def is_weekend_est():
-    if UNLIMITED_MODE == "never":
-        return False
     if UNLIMITED_MODE == "weekend":
         return datetime.now(EST_TIMEZONE).weekday() >= 5
-    return True
+    return UNLIMITED_MODE == "always"
 
 
 # +-------------------------------------------------------------------------+
@@ -1974,7 +1972,22 @@ def purchase_gameplay_items():
     user_id = extract_uid_from_token()
     if not user_id:
         return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "Unknown"})})
-    wallet = fetch_wallet(user_id)
+    payload  = rpc_fields(request)
+    single   = payload.get("itemID") or payload.get("itemId")
+    item_ids = payload.get("itemIDs") or ([single] if single else [])
+    wallet   = fetch_wallet(user_id)
+    if not item_ids:
+        # Not a form we know, so we can't tell what to charge. Show it on /admin.
+        log_unsupported_call()
+    elif not is_weekend_est():
+        prices = {i["id"]: to_amount(i.get("price")) for i in ITEMS_CATALOG}
+        total  = sum(prices.get(i, 0) for i in item_ids)
+        cur    = get_db().execute("UPDATE wallets SET soft_currency = soft_currency - ? WHERE user_id = ? AND soft_currency >= ?",
+                                  (total, user_id, total))
+        get_db().commit()
+        if not cur.rowcount:
+            return jsonify({"payload": json.dumps({"succeeded": False, "errorCode": "InsufficientFunds", "wallet": serialize_wallet(wallet, user_id)})})
+        wallet = fetch_wallet(user_id)
     return jsonify({"payload": json.dumps({"succeeded": True, "errorCode": "None", "wallet": serialize_wallet(wallet, user_id)})})
 
 

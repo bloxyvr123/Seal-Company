@@ -154,7 +154,7 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 |---|---|
 | `YAACC_ADMIN_SECRET` | Password for `/admin`. Admin is off until you set it |
 | `YAACC_OWNER_USERNAME` | Your username, shown with an `[OWNER]` tag |
-| `YAACC_UNLIMITED_MODE` | `always` (default), `weekend` or `never` |
+| `YAACC_UNLIMITED_MODE` | `never` (default) makes players earn their money. `weekend` makes it unlimited on Saturday and Sunday (US Eastern), `always` all the time |
 | `YAACC_PHOTON_APP_ID`, `YAACC_PHOTON_VOICE_APP_ID` | Your Photon app IDs |
 | `YAACC_META_ACCESS_TOKEN` | Used for Meta attestation and the [root detector](#root-detector-quest) |
 | `YAACC_TEST_MODE` | `1` skips Meta attestation and the root check, and gives new devices a random name. For testing your own APK only |
@@ -175,7 +175,7 @@ os.environ["YAACC_ADMIN_SECRET"] = "a long random password"
 
 The old `XERA_*` names still work. Login rewards (`LOGIN_REWARDS`) and scavenger hunt sizes (`SCAVENGER_HUNT_SIZES`) are lists in the same section.
 
-> With `YAACC_UNLIMITED_MODE` on `always`, the game always shows 9,999,999 of everything, so currency rewards and gifts are saved but not visible. Set it to `weekend` or `never` to make them matter.
+> New players start with 100 soft currency, 5,000 hard currency and 10 research points. Soft currency goes back to 100 every Monday. Change the `WEEKDAY_STARTING_*` values to adjust this. While money is unlimited, the game always shows 9,999,999 of everything, so rewards and gifts are saved but not visible.
 
 Never share or commit `.jwt_secret` or the `.db` files.
 
@@ -274,7 +274,7 @@ The server watches for things a normal game shouldn't do:
 
 Open `/admin` and click **Cheat flags** to see who did what. Start on `log`, play normally for a while, and raise the limits if honest players show up. Then set `YAACC_ANTICHEAT` to `block`. It never bans anyone by itself.
 
-The first two checks only run when money isn't unlimited, so set `YAACC_UNLIMITED_MODE` to `weekend` or `never` to use them. The server can't see what happens inside a room, so flying, speed and spawning cheats aren't detected.
+The first two checks don't run while money is unlimited (see `YAACC_UNLIMITED_MODE`). The server can't see what happens inside a room, so flying, speed and spawning cheats aren't detected.
 
 ## Companion page
 
