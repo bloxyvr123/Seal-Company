@@ -177,7 +177,7 @@ The old `XERA_*` names still work. Login rewards (`LOGIN_REWARDS`) and scavenger
 
 > New players start with 100 soft currency, 5,000 hard currency and 10 research points. Soft currency goes back to 100 every Monday. Change the `WEEKDAY_STARTING_*` values to adjust this. While money is unlimited, the game always shows 9,999,999 of everything, so rewards and gifts are saved but not visible.
 
-> Cosmetics cost hard currency. Ones the game data has no price for are free for everyone, including most animals, because nobody could buy them. Logging in while money is unlimited unlocks every cosmetic and all research, and players keep them.
+> Cosmetics cost hard currency. Ones that only come in a bundle are locked too, because the game sells bundles for real money. Hand those out with **Give bundle** on `/admin`. Anything not sold at all is free for everyone. Logging in while money is unlimited unlocks every cosmetic and all research, and players keep them.
 
 Never share or commit `.jwt_secret` or the `.db` files.
 
@@ -272,11 +272,12 @@ The server watches for things a normal game shouldn't do:
 
 - earning more than `YAACC_MAX_GAIN_PER_HOUR` of one currency in an hour
 - buying a cosmetic for less than it costs, or adding cosmetics or research to their own inventory
+- claiming a real-money pack, because the server can't tell if it was paid for
 - sending more than `YAACC_MAX_REQUESTS_PER_MINUTE` requests in a minute
 
 Open `/admin` and click **Cheat flags** to see who did what. Start on `log`, play normally for a while, and raise the limits if honest players show up. Then set `YAACC_ANTICHEAT` to `block`. It never bans anyone by itself.
 
-The first two checks don't run while money is unlimited (see `YAACC_UNLIMITED_MODE`). The server can't see what happens inside a room, so flying, speed and spawning cheats aren't detected.
+Only the request limit runs while money is unlimited (see `YAACC_UNLIMITED_MODE`). The server can't see what happens inside a room, so flying, speed and spawning cheats aren't detected.
 
 ## Companion page
 

@@ -1023,10 +1023,15 @@ def get_research_node_price(node_id):
 load_items_catalog()
 
 
+STARTER_AVATAR_ITEMS = {"animal_gorilla", "bp_head_gorilla", "bp_eye_gorilla", "bp_torso_gorilla",
+                        "bp_arm_l_gorilla", "bp_arm_r_gorilla", "bp_butt_gorilla"}
+
 def free_avatar_items():
-    """Cosmetics everyone gets: those that aren't sold, alone or in a set."""
+    """Cosmetics everyone gets: those that aren't sold, alone, in a set or in a bundle."""
     sold = {i for i, item in AVATAR_ITEMS.items() if item.get("hardPrice")}
+    sold.update(i for pack in IAP_REWARD_TABLE.values() for i in pack.get("avatarItems", []) if i in AVATAR_ITEMS)
     sold.update(part for i in list(sold) for part in AVATAR_ITEMS[i].get("subItemsFlat", []))
+    sold -= STARTER_AVATAR_ITEMS
     return [i for i in AVATAR_ITEMS if i not in sold]
 
 def grant_avatar_items(user_id, item_ids):
@@ -1055,10 +1060,13 @@ def spend_hard_currency(user_id, price):
     return cur.rowcount > 0
 
 def unlock_avatar_items(user_id, everything):
-    owned   = set(read_storage(user_id, "user_inventory", "avatar", {"items": []}).get("items", []))
+    # Added as they are, because a free set can contain a part that's sold.
+    inv     = read_storage(user_id, "user_inventory", "avatar", {"items": []})
+    owned   = set(inv.setdefault("items", []))
     missing = [i for i in (AVATAR_ITEMS if everything else free_avatar_items()) if i not in owned]
     if missing:
-        grant_avatar_items(user_id, missing)
+        inv["items"] += missing
+        write_storage(user_id, "user_inventory", "avatar", inv)
 
 def unlock_all_research_nodes(user_id):
     if not RESEARCH_NODES:
@@ -2797,11 +2805,18 @@ IAP_REWARD_TABLE = {
 # The game data knows every pack, so it overrides the list above.
 for _product in _load_json("econ_products.json") or []:
     IAP_REWARD_TABLE[_product["id"]] = {
+        "name":        _product.get("name", ""),
         "soft":        _product.get("rewardSoft", 0),
         "hard":        _product.get("rewardHard", 0),
         "research":    _product.get("rewardResearchPoints", 0),
         "avatarItems": _product.get("rewardAvatarItemsFlat") or _product.get("rewardAvatarItems") or [],
     }
+
+def grant_pack(user_id, product_id):
+    pack = IAP_REWARD_TABLE.get(product_id, {})
+    add_currency(user_id, pack.get("soft", 0), pack.get("hard", 0), pack.get("research", 0))
+    if pack.get("avatarItems"):
+        grant_avatar_items(user_id, pack["avatarItems"])
 
 @app.route("/v2/rpc/purchase.validate",            methods=["POST", "GET"])
 @app.route("/v2/rpc/purchase.metaQuest",           methods=["POST", "GET"])
@@ -2816,19 +2831,13 @@ def purchase_validate():
     db             = get_db()
     now            = int(time.time())
     is_new         = not db.execute("SELECT id FROM purchases WHERE user_id = ? AND transaction_id = ?", (user_id, transaction_id)).fetchone()
+    # Nothing here proves the player paid, so treat the claim as suspicious.
+    if is_new and not is_weekend_est() and flag_cheat(user_id, "claimed a paid pack", product_id[:100] or "no name"):
+        return jsonify({"payload": json.dumps({"valid": False, "newPurchase": False, "id": transaction_id})})
     if is_new:
         db.execute("INSERT INTO purchases (user_id, product_id, transaction_id, purchase_time, create_time) VALUES (?,?,?,?,?)",
                    (user_id, product_id, transaction_id, now, now))
-        rewards        = IAP_REWARD_TABLE.get(product_id, {})
-        reward_soft    = rewards.get("soft", 0)
-        reward_hard    = rewards.get("hard", 0)
-        reward_research = rewards.get("research", 0)
-        reward_avatar  = rewards.get("avatarItems", [])
-        if reward_soft or reward_hard or reward_research:
-            db.execute("UPDATE wallets SET soft_currency = soft_currency + ?, hard_currency = hard_currency + ?, research_points = research_points + ? WHERE user_id = ?",
-                       (reward_soft, reward_hard, reward_research, user_id))
-        if reward_avatar:
-            grant_avatar_items(user_id, reward_avatar)
+        grant_pack(user_id, product_id)
         db.commit()
     return jsonify({"payload": json.dumps({"valid": True, "newPurchase": is_new, "id": transaction_id})})
 
@@ -3388,6 +3397,31 @@ def admin_gift():
     get_db().commit()
     return jsonify({"ok": True, "player": target["username"], "gift": gift})
 
+@app.route("/admin/bundles", methods=["GET"])
+def admin_bundles():
+    return jsonify({"bundles": [
+        {"id": i, "name": pack.get("name", ""), "soft": pack.get("soft", 0), "hard": pack.get("hard", 0),
+         "research": pack.get("research", 0), "cosmetics": len(pack.get("avatarItems", [])),
+         "animals": [AVATAR_ITEMS[a]["name"] for a in pack.get("avatarItems", []) if AVATAR_ITEMS.get(a, {}).get("type") == "Animal"]}
+        for i, pack in sorted(IAP_REWARD_TABLE.items())]})
+
+@app.route("/admin/bundle", methods=["POST"])
+def admin_bundle():
+    """Give a player everything in a bundle, by its ID or name."""
+    body   = safe_json_body(request)
+    target = admin_target(body)
+    if not target:
+        return jsonify({"error": PLAYER_NOT_FOUND}), 404
+    wanted = str(body.get("bundle") or "").strip().lower()
+    found  = [i for i, pack in IAP_REWARD_TABLE.items() if wanted and wanted in (i.lower(), pack.get("name", "").lower())]
+    if len(found) != 1:
+        return jsonify({"error": "Bundle not found. Use an ID from the Bundles list."}), 404
+    name = IAP_REWARD_TABLE[found[0]].get("name") or found[0]
+    grant_pack(target["user_id"], found[0])
+    notify(target["user_id"], f"You received: {name}", {"bundle": found[0]}, NOTIFY_REWARD)
+    get_db().commit()
+    return jsonify({"ok": True, "player": target["username"], "bundle": found[0]})
+
 @app.route("/admin/announce", methods=["POST"])
 def admin_announce():
     message = str(safe_json_body(request).get("message") or "").strip()
@@ -3443,7 +3477,7 @@ def admin_page():
 {% if test_mode %}<p><b>Test mode is on.</b> Meta checks are off and new players get random names. Turn off YAACC_TEST_MODE before going public.</p>{% endif %}
 {% if not enabled %}<p>Admin is off. Set <code>YAACC_ADMIN_SECRET</code> and reload the server.</p>{% else %}
 <label>Admin secret <input id="secret" type="password" autocomplete="current-password"></label>
-<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button> <button data-get="cheats">Cheat flags</button></p>
+<p><button data-get="players">Players</button> <button data-get="reports">Reports</button> <button data-get="promos">Promo codes</button> <button data-get="versions">Game versions</button> <button data-get="cheats">Cheat flags</button> <button data-get="bundles">Bundles</button></p>
 <pre id="out" aria-live="polite">Enter the secret, then pick something.</pre>
 {% for path, title, fields in forms %}<form data-post="{{ path }}"><fieldset><legend>{{ title }}</legend>
 {% for f, label in fields %}<label>{{ label }}<br><input name="{{ f }}"></label><br>{% endfor %}
@@ -3476,6 +3510,7 @@ document.querySelectorAll("[data-post]").forEach(f => f.onsubmit = e => {
         ("companion", "Make companion code", [("player", "Player name or ID")]),
         ("reports/close", "Close reports about a player", [("player", "Player name or ID")]),
         ("gift", "Send gift", [("player", "Player name or ID"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points")]),
+        ("bundle", "Give bundle", [("player", "Player name or ID"), ("bundle", "Bundle ID, from the Bundles list")]),
         ("announce", "Announce", [("message", "Message to everyone")]),
         ("promo", "Save promo code", [("code", "Code"), ("soft", "Soft currency"), ("hard", "Hard currency"), ("research", "Research points"),
                                       ("avatarItems", "Avatar item IDs, comma separated"), ("maxRedemptions", "Max uses (empty = no limit)")]),

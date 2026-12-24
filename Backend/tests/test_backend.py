@@ -668,14 +668,36 @@ OUTFIT = "outfit_animatronic_blue"
 
 
 def test_only_sold_cosmetics_are_locked(client):
-    owned  = cosmetics(Player(client, "Ann"))
-    priced = {i for i, d in backend.AVATAR_ITEMS.items() if d.get("hardPrice")}
-    parts  = {s for i in priced for s in backend.AVATAR_ITEMS[i].get("subItemsFlat", [])}
-    assert {"animal_gorilla", "bp_head_gorilla", "bp_torso_gorilla", "animal_axolotl"} <= owned
+    owned   = cosmetics(Player(client, "Ann"))
+    priced  = {i for i, d in backend.AVATAR_ITEMS.items() if d.get("hardPrice")}
+    parts   = {s for i in priced for s in backend.AVATAR_ITEMS[i].get("subItemsFlat", [])}
+    bundled = {i for pack in backend.IAP_REWARD_TABLE.values() for i in pack["avatarItems"]}
+    assert owned & (priced | parts | bundled) <= backend.STARTER_AVATAR_ITEMS, "nothing sold is given away"
+    assert set(backend.AVATAR_ITEMS) - owned <= priced | parts | bundled, "nothing is locked that can't be sold"
+    assert [i for i in owned if backend.AVATAR_ITEMS[i]["type"] == "Animal"] == ["animal_gorilla"]
+    assert backend.STARTER_AVATAR_ITEMS <= owned
     print(len(owned), "free,", len(set(backend.AVATAR_ITEMS) - owned), "locked")
-    # Anything nobody could ever buy has to be free.
-    assert set(backend.AVATAR_ITEMS) - owned <= priced | parts
-    assert OUTFIT not in owned
+
+
+def test_admin_can_give_a_bundle(client):
+    p = Player(client, "Ann")
+    before = p.wallet()["hardCurrency"]
+    give = lambda bundle: client.post("/admin/bundle", json={"player": "Ann", "bundle": bundle}, headers=ADMIN)
+    assert give("").status_code == give("nope").status_code == 404
+    assert give("DUCK_BUNDLE").json["ok"]
+    assert "animal_duck" in cosmetics(p) and p.wallet()["hardCurrency"] == before + 10000
+    listed = {b["id"]: b for b in client.get("/admin/bundles", headers=ADMIN).json["bundles"]}
+    assert listed["DUCK_BUNDLE"]["name"] == "Metal Duck Bundle" and len(listed["DUCK_BUNDLE"]["animals"]) == 2
+    assert give(listed["WINTERFOX_BUNDLE"]["name"]).json["bundle"] == "WINTERFOX_BUNDLE"
+
+
+def test_claiming_a_paid_pack_is_flagged(client, monkeypatch):
+    p = Player(client, "Ann")
+    before = p.wallet()
+    monkeypatch.setattr(backend, "ANTICHEAT", "block")
+    assert not p.rpc("purchase.validate", {"sku": "DUCK_BUNDLE", "id": "1"})["valid"]
+    assert p.wallet() == before and "animal_duck" not in cosmetics(p)
+    assert cheat_flags(client) == {"claimed a paid pack": 1}
 
 
 @pytest.mark.parametrize("extra", [[], backend.AVATAR_ITEMS[OUTFIT]["subItemsFlat"]])
